@@ -80,9 +80,7 @@ class MetaMapsHudApp {
     this.importedKeyFromUrl = boot.importedFromUrl;
 
     this.sensors = new WearablesSensors(() => {
-      if (this.screen === 'home' || this.screen === 'settings') {
-        this.renderScreen(false);
-      }
+      this.updateSensorStatusInPlace();
     });
 
     this.navEngine = new NavigationEngine({
@@ -236,7 +234,37 @@ class MetaMapsHudApp {
     } else {
       this.showToast('Bussola non disponibile su questo dispositivo');
     }
-    this.renderScreen(false);
+    this.updateSensorStatusInPlace();
+  }
+
+  private updateSensorStatusInPlace(): void {
+    const liveReady = this.isLiveGoogleReady();
+    const dot = document.getElementById('home-status-dot');
+    const label = document.getElementById('home-status-label');
+    if (dot && label) {
+      dot.className = `status-dot ${
+        liveReady ? (this.sensors.gpsStatus === 'denied' ? 'status-dot--warn' : '') : 'status-dot--demo'
+      }`;
+      label.textContent = liveReady
+        ? this.sensors.gpsStatus === 'active'
+          ? 'Google Maps · GPS'
+          : 'Google Maps Live'
+        : 'Demo GPS';
+    }
+
+    const compassBtn = document.getElementById('btn-enable-compass');
+    if (compassBtn) {
+      const active = this.sensors.compassStatus === 'active';
+      compassBtn.classList.toggle('hud-btn--active', active);
+      compassBtn.textContent = active ? 'Bussola Attiva' : 'Attiva Bussola';
+    }
+
+    const diag = document.getElementById('settings-diagnostics-text');
+    if (diag) {
+      diag.textContent = `GPS: ${this.sensors.gpsStatus} · Bussola: ${this.sensors.compassStatus} · WebMCP: ${
+        'modelContext' in document ? 'supportato' : 'fallback UI'
+      }`;
+    }
   }
 
   private isLiveGoogleReady(): boolean {
@@ -491,8 +519,8 @@ class MetaMapsHudApp {
             <h1 class="hud-title">Maps HUD</h1>
           </div>
           <div class="status-pill">
-            <span class="status-dot ${statusDotClass}"></span>
-            <span>${statusLabel}</span>
+            <span class="status-dot ${statusDotClass}" id="home-status-dot"></span>
+            <span id="home-status-label">${statusLabel}</span>
           </div>
         </header>
 
@@ -876,7 +904,7 @@ class MetaMapsHudApp {
       <div class="screen">
         <header class="hud-topbar">
           <h1 class="hud-title">Impostazioni API</h1>
-          <button type="button" class="hud-btn" id="btn-settings-back">
+          <button type="button" class="hud-btn" id="btn-settings-back" data-initial-focus="true">
             Indietro
           </button>
         </header>
@@ -890,7 +918,6 @@ class MetaMapsHudApp {
               type="password"
               placeholder="AIzaSy…"
               value="${this.escapeAttr(this.settings.googleApiKey)}"
-              data-initial-focus="true"
             />
             <p class="settings-help">
               Il browser del telefono e quello degli occhiali hanno memorie separate. Inserisci la chiave qui da telefono, poi copia l’URL sotto e incollalo nell’app Meta AI → Web Apps.
@@ -945,6 +972,7 @@ class MetaMapsHudApp {
               id="input-home-addr"
               class="hud-input"
               type="text"
+              autocomplete="street-address"
               value="${this.escapeAttr(this.settings.homeAddress)}"
             />
           </div>
@@ -955,13 +983,14 @@ class MetaMapsHudApp {
               id="input-work-addr"
               class="hud-input"
               type="text"
+              autocomplete="street-address"
               value="${this.escapeAttr(this.settings.workAddress)}"
             />
           </div>
 
           <div class="settings-card">
             <div class="settings-label">Diagnostica Meta Ray-Ban Display</div>
-            <p class="settings-help">
+            <p class="settings-help" id="settings-diagnostics-text">
               GPS: ${this.sensors.gpsStatus} · Bussola: ${this.sensors.compassStatus} · WebMCP: ${
                 'modelContext' in document ? 'supportato' : 'fallback UI'
               }
@@ -980,13 +1009,33 @@ class MetaMapsHudApp {
       </div>
     `;
 
+    const keyInputEl = document.getElementById('input-api-key') as HTMLInputElement;
+    const homeInputEl = document.getElementById('input-home-addr') as HTMLInputElement;
+    const workInputEl = document.getElementById('input-work-addr') as HTMLInputElement;
+
+    // Keep typed values live in state and scroll comfortably into view when virtual keyboard opens
+    [keyInputEl, homeInputEl, workInputEl].forEach((el) => {
+      el?.addEventListener('focus', () => {
+        window.setTimeout(() => {
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }, 180);
+      });
+    });
+
+    keyInputEl?.addEventListener('input', () => {
+      this.settings.googleApiKey = keyInputEl.value;
+    });
+    homeInputEl?.addEventListener('input', () => {
+      this.settings.homeAddress = homeInputEl.value;
+    });
+    workInputEl?.addEventListener('input', () => {
+      this.settings.workAddress = workInputEl.value;
+    });
+
     document.getElementById('btn-settings-back')?.addEventListener('click', () => this.goBack());
 
     document.getElementById('btn-copy-glasses-url')?.addEventListener('click', async () => {
-      const keyInput = document.getElementById('input-api-key') as HTMLInputElement;
-      const homeInput = document.getElementById('input-home-addr') as HTMLInputElement;
-      const workInput = document.getElementById('input-work-addr') as HTMLInputElement;
-      const trimmedKey = keyInput.value.trim();
+      const trimmedKey = keyInputEl.value.trim();
 
       if (trimmedKey.length < 10) {
         this.showToast('Inserisci prima la Google Maps API Key');
@@ -996,8 +1045,8 @@ class MetaMapsHudApp {
       const tempSettings: AppSettings = {
         ...this.settings,
         googleApiKey: trimmedKey,
-        homeAddress: homeInput.value.trim() || this.settings.homeAddress,
-        workAddress: workInput.value.trim() || this.settings.workAddress,
+        homeAddress: homeInputEl.value.trim() || this.settings.homeAddress,
+        workAddress: workInputEl.value.trim() || this.settings.workAddress,
       };
       const launchUrl = buildGlassesLaunchUrl(tempSettings);
 
@@ -1016,8 +1065,7 @@ class MetaMapsHudApp {
     });
 
     document.getElementById('btn-toggle-demo')?.addEventListener('click', () => {
-      const keyInput = document.getElementById('input-api-key') as HTMLInputElement;
-      const trimmedKey = keyInput.value.trim();
+      const trimmedKey = keyInputEl.value.trim();
       if (this.settings.useDemoMode && trimmedKey.length < 10) {
         this.showToast('Inserisci una Google Maps API Key per passare a Live GPS');
         return;

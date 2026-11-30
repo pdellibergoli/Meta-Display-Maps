@@ -36,18 +36,23 @@ export class WearablesSensors {
     this.onStatusChange = onStatusChange ?? null;
   }
 
+  private setGpsStatus(next: 'idle' | 'active' | 'denied' | 'unavailable'): void {
+    if (this.gpsStatus !== next) {
+      this.gpsStatus = next;
+      this.onStatusChange?.();
+    }
+  }
+
   public startGps(onReading: (reading: GpsReading) => void): void {
     this.onGpsCallback = onReading;
     if (!('geolocation' in navigator)) {
-      this.gpsStatus = 'unavailable';
-      this.onStatusChange?.();
+      this.setGpsStatus('unavailable');
       return;
     }
 
     this.stopGps();
     this.geoWatchId = navigator.geolocation.watchPosition(
       (pos) => {
-        this.gpsStatus = 'active';
         const reading: GpsReading = {
           position: { lat: pos.coords.latitude, lng: pos.coords.longitude },
           accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
@@ -63,11 +68,10 @@ export class WearablesSensors {
         };
         this.lastGps = reading;
         this.onGpsCallback?.(reading);
-        this.onStatusChange?.();
+        this.setGpsStatus('active');
       },
       (err) => {
-        this.gpsStatus = err.code === err.PERMISSION_DENIED ? 'denied' : 'unavailable';
-        this.onStatusChange?.();
+        this.setGpsStatus(err.code === err.PERMISSION_DENIED ? 'denied' : 'unavailable');
       },
       {
         enableHighAccuracy: true,
@@ -92,7 +96,6 @@ export class WearablesSensors {
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          this.gpsStatus = 'active';
           const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
           this.lastGps = {
             position: loc,
@@ -101,7 +104,7 @@ export class WearablesSensors {
             speedMps: Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
             timestamp: pos.timestamp || Date.now(),
           };
-          this.onStatusChange?.();
+          this.setGpsStatus('active');
           resolve(loc);
         },
         () => resolve(null),
