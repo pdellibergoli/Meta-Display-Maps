@@ -10,9 +10,10 @@ import type {
 } from './types';
 import { DEMO_PLACES, cloneDemoRouteWithMode } from './data/demoRoutes';
 import { getManeuverSvg, getTravelModeIcon, getTravelModeLabel } from './components/maneuverIcons';
+import { GoogleMapHudRenderer } from './components/googleMapHud';
 import { HudMiniMapRenderer } from './components/miniMap';
 import { formatDistance, formatDuration, formatEta } from './services/geo';
-import { computeGoogleRoute, searchGooglePlaces } from './services/googleMaps';
+import { computeGoogleRoute, loadGoogleMapsApi, searchGooglePlaces } from './services/googleMaps';
 import { NavigationEngine } from './services/navigationEngine';
 import { WearablesSensors, registerWebMcpTools } from './services/sensors';
 import {
@@ -53,6 +54,7 @@ class MetaMapsHudApp {
   private navEngine: NavigationEngine;
   private latestSnapshot: NavigationSnapshot | null = null;
   private miniMap: HudMiniMapRenderer | null = null;
+  private googleMapHud: GoogleMapHudRenderer | null = null;
   private toastTimer: number | null = null;
   private webMcpController: AbortController | null = null;
 
@@ -259,8 +261,17 @@ class MetaMapsHudApp {
       this.navDom.orientBtn.textContent =
         this.settings.mapOrientation === 'heading-up' ? 'Bussola' : 'Nord';
     }
-    if (this.latestSnapshot && this.miniMap) {
-      this.miniMap.render(this.latestSnapshot, this.settings.mapOrientation, performance.now());
+    if (this.latestSnapshot) {
+      if (this.googleMapHud) {
+        this.googleMapHud.update(this.latestSnapshot, this.settings.mapOrientation);
+      } else if (this.miniMap) {
+        this.miniMap.render(
+          this.latestSnapshot,
+          this.settings.mapOrientation,
+          performance.now(),
+          this.settings.mapStyle,
+        );
+      }
     }
   }
 
@@ -388,6 +399,8 @@ class MetaMapsHudApp {
     this.navEngine.stop();
     this.latestSnapshot = null;
     this.miniMap = null;
+    this.googleMapHud?.destroy();
+    this.googleMapHud = null;
     this.navDom = {};
     this.applyScreen('home', true);
     this.updateSimControls();
@@ -399,6 +412,8 @@ class MetaMapsHudApp {
 
   private renderScreen(resetFocus: boolean): void {
     this.miniMap = null;
+    this.googleMapHud?.destroy();
+    this.googleMapHud = null;
     this.navDom = {};
 
     if (this.screen === 'home') {
@@ -624,7 +639,8 @@ class MetaMapsHudApp {
           <span style="font-size:12px;color:rgba(255,255,255,0.55);">${getTravelModeLabel(snap.route.travelMode)}</span>
         </div>
 
-        <div class="minimap-wrap">
+        <div class="minimap-wrap" id="minimap-wrap">
+          <div class="gmap-host" id="gmap-host" style="display:none;"></div>
           <canvas class="minimap-canvas" id="hud-minimap-canvas"></canvas>
           <div class="minimap-overlay-badge" id="nav-offroute-badge">
             ${snap.route.source === 'google' ? 'GOOGLE MAPS' : 'SIMULAZIONE GPS'}
@@ -673,7 +689,34 @@ class MetaMapsHudApp {
     };
 
     const canvas = document.getElementById('hud-minimap-canvas') as HTMLCanvasElement;
+    const gmapHost = document.getElementById('gmap-host') as HTMLDivElement;
     this.miniMap = new HudMiniMapRenderer(canvas);
+
+    // Mount real Google Maps Night HUD whenever API key is configured and mapStyle is 'streets'
+    const hasApiKey = this.settings.googleApiKey.trim().length > 10;
+    if (this.settings.mapStyle === 'streets' && hasApiKey) {
+      const mountRealGoogleMap = (): void => {
+        if (this.screen !== 'nav' || !document.body.contains(gmapHost)) return;
+        const currentSnap = this.latestSnapshot ?? snap;
+        const renderer = new GoogleMapHudRenderer(gmapHost);
+        if (renderer.initIfReady(currentSnap.route, currentSnap.position)) {
+          this.googleMapHud = renderer;
+          gmapHost.style.display = 'block';
+          canvas.style.display = 'none';
+          renderer.update(currentSnap, this.settings.mapOrientation);
+        }
+      };
+
+      if (window.google?.maps?.Map) {
+        mountRealGoogleMap();
+      } else {
+        void loadGoogleMapsApi(this.settings.googleApiKey)
+          .then(() => mountRealGoogleMap())
+          .catch(() => {
+            // Keep Carto dark street-tile Canvas map seamlessly active
+          });
+      }
+    }
 
     this.navDom.orientBtn!.addEventListener('click', () => this.toggleMapOrientation());
     this.navDom.voiceBtn!.addEventListener('click', () => this.toggleVoice());
@@ -744,7 +787,8 @@ class MetaMapsHudApp {
       } else {
         const speedLabel = snap.isSimulating ? ` · ${snap.simSpeedMultiplier}×` : '';
         this.navDom.offRouteBadge.textContent =
-          (snap.route.source === 'google' ? 'GOOGLE MAPS' : 'SIMULAZIONE GPS') + speedLabel;
+          (this.googleMapHud || snap.route.source === 'google' ? 'GOOGLE MAPS' : 'MAPPA STRADALE') +
+          speedLabel;
         this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
       }
     }
@@ -762,8 +806,10 @@ class MetaMapsHudApp {
       }
     }
 
-    if (this.miniMap) {
-      this.miniMap.render(snap, this.settings.mapOrientation, performance.now());
+    if (this.googleMapHud) {
+      this.googleMapHud.update(snap, this.settings.mapOrientation);
+    } else if (this.miniMap) {
+      this.miniMap.render(snap, this.settings.mapOrientation, performance.now(), this.settings.mapStyle);
     }
   }
 
@@ -880,6 +926,20 @@ class MetaMapsHudApp {
           </div>
 
           <div class="settings-card">
+            <div class="settings-row-inline">
+              <div>
+                <div class="settings-label">Stile Mappa HUD</div>
+                <p class="settings-help">
+                  ${this.settings.mapStyle === 'streets' ? 'Google Maps / Strade reali con percorso blu navigazione' : 'Radar minimalista ad alta trasparenza'}
+                </p>
+              </div>
+              <button type="button" class="hud-btn hud-btn--active" id="btn-toggle-map-style">
+                ${this.settings.mapStyle === 'streets' ? 'Google Maps' : 'Radar'}
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-card">
             <label class="settings-label" for="input-home-addr">Indirizzo rapido “Casa”</label>
             <input
               id="input-home-addr"
@@ -947,6 +1007,12 @@ class MetaMapsHudApp {
       } catch {
         window.prompt('Copia questo URL e incollalo in Meta AI → Web Apps:', launchUrl);
       }
+    });
+
+    document.getElementById('btn-toggle-map-style')?.addEventListener('click', () => {
+      this.settings.mapStyle = this.settings.mapStyle === 'streets' ? 'radar' : 'streets';
+      saveSettings(this.settings);
+      this.renderSettingsScreen();
     });
 
     document.getElementById('btn-toggle-demo')?.addEventListener('click', () => {

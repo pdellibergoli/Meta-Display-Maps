@@ -1,9 +1,56 @@
-import type { MapOrientation, NavigationSnapshot } from '../types';
+import type { MapOrientation, MapStyle, NavigationSnapshot } from '../types';
 import { normalizeAngle, projectToLocalMeters, shortestAngleDelta } from '../services/geo';
 
+interface TileEntry {
+  img: HTMLImageElement;
+  loaded: boolean;
+  failed: boolean;
+}
+
+const TILE_SIZE = 256;
+const tileCache = new Map<string, TileEntry>();
+
+function latLngToWorldPx(lat: number, lng: number, zoom: number): { x: number; y: number } {
+  const scale = TILE_SIZE * Math.pow(2, zoom);
+  const x = ((lng + 180) / 360) * scale;
+  const sinLat = Math.sin((lat * Math.PI) / 180);
+  const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+  return { x, y };
+}
+
+function getDarkStreetTile(z: number, x: number, y: number): TileEntry {
+  const n = Math.pow(2, z);
+  const wx = ((x % n) + n) % n;
+  const key = `${z}/${wx}/${y}`;
+  const cached = tileCache.get(key);
+  if (cached) return cached;
+
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  const entry: TileEntry = { img, loaded: false, failed: false };
+  img.onload = () => {
+    entry.loaded = true;
+  };
+  img.onerror = () => {
+    entry.failed = true;
+  };
+
+  const sub = ['a', 'b', 'c', 'd'][(wx + y) & 3];
+  img.src = `https://${sub}.basemaps.cartocdn.com/dark_all/${z}/${wx}/${y}@2x.png`;
+
+  // Keep memory footprint tiny on smart glasses
+  if (tileCache.size > 72) {
+    const firstKey = tileCache.keys().next().value;
+    if (firstKey) tileCache.delete(firstKey);
+  }
+  tileCache.set(key, entry);
+  return entry;
+}
+
 /**
- * Additive-light optical waveguide mini-map renderer.
- * Pure #000000 pixels remain optically transparent on Meta Ray-Ban Display.
+ * Dual-style HUD Canvas Mini-Map Renderer:
+ * - 'streets': Google Maps Night Navigation look with dark street map tiles + Google Blue (#4285F4) route
+ * - 'radar': Ultra-minimal transparent additive waveguide radar
  */
 export class HudMiniMapRenderer {
   private canvas: HTMLCanvasElement;
@@ -20,7 +67,12 @@ export class HudMiniMapRenderer {
     this.ctx = context;
   }
 
-  public render(snapshot: NavigationSnapshot, orientation: MapOrientation, nowMs: number): void {
+  public render(
+    snapshot: NavigationSnapshot,
+    orientation: MapOrientation,
+    nowMs: number,
+    mapStyle: MapStyle = 'streets',
+  ): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const cssWidth = this.canvas.clientWidth || 544;
     const cssHeight = this.canvas.clientHeight || 242;
@@ -35,12 +87,10 @@ export class HudMiniMapRenderer {
     const ctx = this.ctx;
     ctx.save();
     ctx.scale(dpr, dpr);
-
-    // Pure transparent-black clear for additive display
     ctx.clearRect(0, 0, cssWidth, cssHeight);
 
     const cx = cssWidth * 0.5;
-    const cy = cssHeight * 0.64; // Forward look-ahead bias
+    const cy = cssHeight * 0.64; // Forward look-ahead bias like Google Maps Navigation
 
     const targetRot = orientation === 'heading-up' ? snapshot.headingDeg : 0;
     if (!this.initializedRotation) {
@@ -52,12 +102,28 @@ export class HudMiniMapRenderer {
     }
 
     const rotRad = (this.renderedRotationDeg * Math.PI) / 180;
-    // Scale: walking ~ 1.45 px/m (~165m lookahead), driving ~ 0.65 px/m (~370m lookahead)
-    const scale = snapshot.route.travelMode === 'DRIVING' ? 0.68 : 1.38;
+    const zoom = snapshot.route.travelMode === 'DRIVING' ? 16 : 17;
+
+    // Exact Web Mercator pixel projection when in street-tile mode so route snaps 1:1 to real roads!
+    const metersPerPixel =
+      (156543.03392 * Math.cos((snapshot.position.lat * Math.PI) / 180)) / Math.pow(2, zoom);
+    const scale = mapStyle === 'streets' ? 1 / metersPerPixel : snapshot.route.travelMode === 'DRIVING' ? 0.68 : 1.38;
+
+    const centerWorld = latLngToWorldPx(snapshot.position.lat, snapshot.position.lng, zoom);
 
     const toCanvas = (lat: number, lng: number): { x: number; y: number } => {
+      if (mapStyle === 'streets') {
+        const ptWorld = latLngToWorldPx(lat, lng, zoom);
+        const dx = ptWorld.x - centerWorld.x;
+        const dy = ptWorld.y - centerWorld.y;
+        const cos = Math.cos(-rotRad);
+        const sin = Math.sin(-rotRad);
+        return {
+          x: cx + (dx * cos - dy * sin),
+          y: cy + (dx * sin + dy * cos),
+        };
+      }
       const local = projectToLocalMeters(snapshot.position, { lat, lng });
-      // Rotate world (east=+x, north=+y) by -heading so heading points straight UP (-canvasY)
       const cos = Math.cos(rotRad);
       const sin = Math.sin(rotRad);
       const rx = local.x * cos - local.y * sin;
@@ -68,29 +134,61 @@ export class HudMiniMapRenderer {
       };
     };
 
-    // 1. Subtle additive range arcs (50m and 110m rings)
-    ctx.save();
-    const ringMeters = snapshot.route.travelMode === 'DRIVING' ? [100, 220] : [50, 110];
-    ringMeters.forEach((m, idx) => {
-      const r = m * scale;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, Math.PI * 1.08, Math.PI * 1.92);
-      ctx.strokeStyle = idx === 0 ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.08)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 6]);
-      ctx.stroke();
+    // 1. Background layer: Real Dark Street Map Tiles (Google Maps Night look) OR Radar rings
+    if (mapStyle === 'streets') {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(-rotRad);
 
-      ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
-      ctx.font = '600 10px "Inter", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`${m}m`, cx, cy - r - 4);
-    });
-    ctx.restore();
+      const centerTileX = Math.floor(centerWorld.x / TILE_SIZE);
+      const centerTileY = Math.floor(centerWorld.y / TILE_SIZE);
+      const tileRadius = 2;
 
-    // 2. Full route polyline — dimmed past + luminous glowing upcoming route
+      // Boost street legibility while crushing near-black background to true #000 for waveguide transparency
+      ctx.filter = 'contrast(1.22) brightness(1.18)';
+
+      for (let tx = centerTileX - tileRadius; tx <= centerTileX + tileRadius; tx++) {
+        for (let ty = centerTileY - tileRadius; ty <= centerTileY + tileRadius; ty++) {
+          const entry = getDarkStreetTile(zoom, tx, ty);
+          const drawX = tx * TILE_SIZE - centerWorld.x;
+          const drawY = ty * TILE_SIZE - centerWorld.y;
+          if (entry.loaded && !entry.failed) {
+            ctx.drawImage(entry.img, drawX, drawY, TILE_SIZE, TILE_SIZE);
+          }
+        }
+      }
+      ctx.filter = 'none';
+      ctx.restore();
+
+      // Soft dark vignette at edges for seamless additive blending into HUD
+      const vig = ctx.createRadialGradient(cx, cy, cssHeight * 0.25, cx, cy, cssWidth * 0.62);
+      vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      vig.addColorStop(1, 'rgba(0, 0, 0, 0.58)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, cssWidth, cssHeight);
+    } else {
+      ctx.save();
+      const ringMeters = snapshot.route.travelMode === 'DRIVING' ? [100, 220] : [50, 110];
+      ringMeters.forEach((m, idx) => {
+        const r = m * scale;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, Math.PI * 1.08, Math.PI * 1.92);
+        ctx.strokeStyle = idx === 0 ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.08)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 6]);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
+        ctx.font = '600 10px "Inter", system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${m}m`, cx, cy - r - 4);
+      });
+      ctx.restore();
+    }
+
+    // 2. Full route polyline — dimmed past + vivid Google Maps Blue upcoming ribbon
     const allPts = snapshot.route.fullPath.map((pt) => toCanvas(pt.lat, pt.lng));
-    const currentStep = snapshot.route.steps[snapshot.activeStepIndex];
     const remainingPts: Array<{ x: number; y: number }> = [{ x: cx, y: cy }];
 
     for (let i = snapshot.activeStepIndex; i < snapshot.route.steps.length; i++) {
@@ -100,7 +198,6 @@ export class HudMiniMapRenderer {
       }
     }
 
-    // Subtle past path trace
     if (allPts.length >= 2) {
       ctx.save();
       ctx.beginPath();
@@ -108,50 +205,44 @@ export class HudMiniMapRenderer {
       for (let i = 1; i < allPts.length; i++) {
         ctx.lineTo(allPts[i].x, allPts[i].y);
       }
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-      ctx.lineWidth = 5;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
+      ctx.lineWidth = 6;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.stroke();
       ctx.restore();
     }
 
-    // Active upcoming route corridor glow + crisp core
+    // Google Maps Navigation Blue ribbon (casing + core + bright center)
     if (remainingPts.length >= 2) {
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      // Soft additive halo
       ctx.beginPath();
       ctx.moveTo(remainingPts[0].x, remainingPts[0].y);
       for (let i = 1; i < remainingPts.length; i++) {
         ctx.lineTo(remainingPts[i].x, remainingPts[i].y);
       }
-      ctx.strokeStyle = snapshot.offRoute
-        ? 'rgba(255, 176, 32, 0.32)'
-        : 'rgba(0, 229, 160, 0.28)';
-      ctx.lineWidth = 14;
+      // Outer dark-blue Google Maps ribbon border
+      ctx.strokeStyle = snapshot.offRoute ? 'rgba(180, 83, 9, 0.85)' : '#174EA6';
+      ctx.lineWidth = 12;
       ctx.stroke();
 
-      // Core high-luminance route vector
-      ctx.beginPath();
-      ctx.moveTo(remainingPts[0].x, remainingPts[0].y);
-      for (let i = 1; i < remainingPts.length; i++) {
-        ctx.lineTo(remainingPts[i].x, remainingPts[i].y);
-      }
-      ctx.strokeStyle = snapshot.offRoute ? '#FFB020' : '#00E5A0';
-      ctx.lineWidth = 5.5;
+      // Main Google Maps Blue fill
+      ctx.strokeStyle = snapshot.offRoute ? '#FFB020' : '#4285F4';
+      ctx.lineWidth = 7.5;
       ctx.stroke();
 
-      // White specular center filament for daylight legibility
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-      ctx.lineWidth = 1.6;
+      // Subtle specular center line for bright outdoor HUD visibility
+      ctx.strokeStyle = snapshot.offRoute ? 'rgba(255,255,255,0.6)' : '#8AB4F8';
+      ctx.lineWidth = 2;
       ctx.stroke();
       ctx.restore();
     }
 
     // 3. Next maneuver turn node highlight
+    const currentStep = snapshot.route.steps[snapshot.activeStepIndex];
     if (currentStep && !snapshot.arrived) {
       const turnPt = toCanvas(currentStep.endLocation.lat, currentStep.endLocation.lng);
       const imminent = snapshot.distanceToNextManeuverMeters <= 45;
@@ -159,37 +250,39 @@ export class HudMiniMapRenderer {
 
       ctx.save();
       ctx.beginPath();
-      ctx.arc(turnPt.x, turnPt.y, 10 + pulse * 6, 0, Math.PI * 2);
+      ctx.arc(turnPt.x, turnPt.y, 10 + pulse * 5, 0, Math.PI * 2);
       ctx.strokeStyle = imminent
-        ? `rgba(255, 176, 32, ${0.4 + pulse * 0.45})`
-        : `rgba(56, 189, 248, ${0.3 + pulse * 0.35})`;
-      ctx.lineWidth = 2;
+        ? `rgba(255, 176, 32, ${0.45 + pulse * 0.45})`
+        : `rgba(138, 180, 248, ${0.35 + pulse * 0.4})`;
+      ctx.lineWidth = 2.2;
       ctx.stroke();
 
       ctx.beginPath();
       ctx.arc(turnPt.x, turnPt.y, 5.5, 0, Math.PI * 2);
       ctx.fillStyle = imminent ? '#FFB020' : '#FFFFFF';
       ctx.fill();
+      ctx.strokeStyle = '#174EA6';
+      ctx.lineWidth = 2;
+      ctx.stroke();
       ctx.restore();
     }
 
-    // 4. Destination beacon
+    // 4. Destination pin (Google Maps red pin circle)
     const destCoord = snapshot.route.fullPath[snapshot.route.fullPath.length - 1];
     if (destCoord) {
       const destPt = toCanvas(destCoord.lat, destCoord.lng);
       ctx.save();
       ctx.beginPath();
-      ctx.arc(destPt.x, destPt.y, 8, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
+      ctx.arc(destPt.x, destPt.y, 8.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#EA4335';
       ctx.fill();
-      ctx.beginPath();
-      ctx.arc(destPt.x, destPt.y, 3.8, 0, Math.PI * 2);
-      ctx.fillStyle = '#000000';
-      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
       ctx.restore();
     }
 
-    // 5. Wearer directional field-of-view cone & position chevron
+    // 5. Google Maps Navigation User Puck (white circle + blue arrow + forward beam)
     const userChevronAngleRad =
       orientation === 'heading-up'
         ? 0
@@ -199,10 +292,9 @@ export class HudMiniMapRenderer {
     ctx.translate(cx, cy);
     ctx.rotate(userChevronAngleRad);
 
-    // Subtle forward gaze cone
-    const coneGrad = ctx.createRadialGradient(0, 0, 4, 0, -28, 52);
-    coneGrad.addColorStop(0, 'rgba(56, 189, 248, 0.42)');
-    coneGrad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
+    const coneGrad = ctx.createRadialGradient(0, 0, 6, 0, -28, 52);
+    coneGrad.addColorStop(0, 'rgba(66, 133, 244, 0.46)');
+    coneGrad.addColorStop(1, 'rgba(66, 133, 244, 0.0)');
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.arc(0, 0, 52, -Math.PI * 0.72, -Math.PI * 0.28);
@@ -210,21 +302,27 @@ export class HudMiniMapRenderer {
     ctx.fillStyle = coneGrad;
     ctx.fill();
 
-    // Crisp white navigation arrow
+    // White navigation puck disc
     ctx.beginPath();
-    ctx.moveTo(0, -13);
-    ctx.lineTo(10, 9);
-    ctx.lineTo(0, 4);
-    ctx.lineTo(-10, 9);
-    ctx.closePath();
+    ctx.arc(0, 0, 14, 0, Math.PI * 2);
     ctx.fillStyle = '#FFFFFF';
     ctx.fill();
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+    ctx.lineWidth = 1.5;
     ctx.stroke();
+
+    // Google Blue direction arrow inside puck
+    ctx.beginPath();
+    ctx.moveTo(0, -9);
+    ctx.lineTo(7, 6);
+    ctx.lineTo(0, 3);
+    ctx.lineTo(-7, 6);
+    ctx.closePath();
+    ctx.fillStyle = '#4285F4';
+    ctx.fill();
     ctx.restore();
 
-    // 6. Floating North compass indicator (top-right corner of mini-map)
+    // 6. Floating North compass indicator (top-right corner)
     const compX = cssWidth - 28;
     const compY = 26;
     const northAngle = -rotRad;
@@ -233,35 +331,32 @@ export class HudMiniMapRenderer {
 
     ctx.beginPath();
     ctx.arc(0, 0, 17, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillStyle = 'rgba(15, 20, 26, 0.85)';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.26)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
     ctx.rotate(northAngle);
-    // North red-amber pointer
     ctx.beginPath();
     ctx.moveTo(0, -11);
     ctx.lineTo(4, -2);
     ctx.lineTo(-4, -2);
     ctx.closePath();
-    ctx.fillStyle = '#FF5A5F';
+    ctx.fillStyle = '#EA4335';
     ctx.fill();
 
-    // South subtle pointer
     ctx.beginPath();
     ctx.moveTo(0, 11);
     ctx.lineTo(3.5, 2);
     ctx.lineTo(-3.5, 2);
     ctx.closePath();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
     ctx.fill();
     ctx.restore();
 
-    // Static 'N' caption below compass dial
     ctx.save();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
     ctx.font = '700 9px "Inter", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(orientation === 'heading-up' ? 'BUSSOLA' : 'NORD', compX, compY + 29);

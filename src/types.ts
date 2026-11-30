@@ -60,11 +60,14 @@ export type AppScreen = 'home' | 'nav' | 'steps' | 'settings';
 
 export type MapOrientation = 'heading-up' | 'north-up';
 
+export type MapStyle = 'streets' | 'radar';
+
 export interface AppSettings {
   googleApiKey: string;
   useDemoMode: boolean;
   voiceEnabled: boolean;
   mapOrientation: MapOrientation;
+  mapStyle: MapStyle;
   travelMode: TravelMode;
   homeAddress: string;
   workAddress: string;

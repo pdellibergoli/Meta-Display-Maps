@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   useDemoMode: ENV_API_KEY.length <= 10,
   voiceEnabled: true,
   mapOrientation: 'heading-up',
+  mapStyle: 'streets',
   travelMode: 'WALKING',
   homeAddress: 'Piazza del Duomo, Milano',
   workAddress: 'Porta Nuova, Milano',
