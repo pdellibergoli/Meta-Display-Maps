@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "name": "Maps HUD",
+  "description": "Indicazioni turn-by-turn Google Maps e mini-mappa bussola per Meta Ray-Ban Display.",
+  "appearance": {
+    "theme_color": "#00E5A0",
+    "icon": {
+      "src": "../icon.svg",
+      "type": "monochrome"
+    },
+    "icon_background": {
+      "colors": ["#34D399", "#059669", "#065F46", "#022C22"],
+      "stops": [0.0, 0.33, 0.66, 1.0],
+      "inner_glow_color": "#6EE7B7"
+    }
+  }
+}

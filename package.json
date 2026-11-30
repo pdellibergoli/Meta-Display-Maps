@@ -1,0 +1,18 @@
+{
+  "name": "meta-maps-hud",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Turn-by-turn Google Maps HUD Web App for Meta Ray-Ban Display smart glasses",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:singlefile": "tsc --noEmit && SINGLEFILE=1 vite build --outDir dist-preview",
+    "preview": "vite preview --host"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

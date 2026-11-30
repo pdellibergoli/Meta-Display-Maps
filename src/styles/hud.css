@@ -1,0 +1,899 @@
+/* ============================================================================
+   Maps HUD for Meta Ray-Ban Display (600x600 Additive Optical Waveguide)
+   Pure #000000 = optically transparent on the glasses.
+   ============================================================================ */
+
+:root {
+  --hud-bg: #000000;
+  --hud-surface: rgba(20, 24, 28, 0.86);
+  --hud-surface-elevated: rgba(30, 36, 42, 0.94);
+  --hud-border: rgba(255, 255, 255, 0.16);
+  --hud-border-strong: rgba(255, 255, 255, 0.34);
+
+  --hud-text: #ffffff;
+  --hud-text-secondary: rgba(255, 255, 255, 0.72);
+  --hud-text-muted: rgba(255, 255, 255, 0.48);
+
+  --hud-accent: #00e5a0;
+  --hud-accent-dim: rgba(0, 229, 160, 0.16);
+  --hud-sky: #38bdf8;
+  --hud-amber: #ffb020;
+  --hud-amber-dim: rgba(255, 176, 32, 0.18);
+  --hud-danger: #ff5a5f;
+
+  --hud-focus-ring: #ffffff;
+  --hud-font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --hud-font-body: 'Inter', system-ui, -apple-system, sans-serif;
+
+  --hud-safe-pad: 22px;
+  --hud-radius-lg: 18px;
+  --hud-radius-md: 13px;
+  --hud-radius-sm: 10px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #000000;
+  color: var(--hud-text);
+  font-family: var(--hud-font-body);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+}
+
+/* ============================================================================
+   Dual-Mode Shell:
+   - Glasses (<= 660px): 100% pure 600x600 HUD, zero chrome
+   - Desktop (> 660px): Centered 600x600 optical preview + simulator dock
+   ============================================================================ */
+
+.shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000000;
+}
+
+.sim-sidebar {
+  display: none;
+}
+
+.glasses-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: #000000;
+  overflow: hidden;
+}
+
+.world-backdrop {
+  display: none;
+}
+
+.hud-viewport {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  background: #000000;
+  display: flex;
+  flex-direction: column;
+  padding: var(--hud-safe-pad);
+  overflow: hidden;
+}
+
+/* Desktop preview environment when not on glasses hardware (600x600) */
+@media (min-width: 640px) and (min-height: 640px) {
+  .shell:not(.pure-glasses-mode) {
+    background: radial-gradient(circle at 30% 20%, #14191f 0%, #090b0e 65%, #050608 100%);
+    gap: 24px;
+    padding: 20px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .shell:not(.pure-glasses-mode) .glasses-stage {
+    width: min(600px, calc(100vw - 40px));
+    height: min(600px, calc(100vw - 40px));
+    flex: 0 0 auto;
+    border-radius: 34px;
+    border: 2px solid rgba(255, 255, 255, 0.16);
+    box-shadow:
+      0 28px 80px rgba(0, 0, 0, 0.85),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  }
+
+  .shell:not(.pure-glasses-mode) .world-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    transition: opacity 0.25s ease, background 0.3s ease;
+  }
+
+  .shell:not(.pure-glasses-mode) .glasses-stage.bg-black .world-backdrop {
+    opacity: 0;
+  }
+
+  .shell:not(.pure-glasses-mode) .glasses-stage.bg-daylight .world-backdrop {
+    opacity: 1;
+    background:
+      linear-gradient(180deg, #4b6c88 0%, #6f8da3 38%, #4d5156 39%, #2f3338 100%);
+  }
+
+  .shell:not(.pure-glasses-mode) .glasses-stage.bg-daylight .hud-viewport {
+    mix-blend-mode: screen;
+    background: transparent;
+  }
+
+  .shell:not(.pure-glasses-mode) .glasses-stage.bg-night .world-backdrop {
+    opacity: 1;
+    background:
+      radial-gradient(circle at 22% 36%, rgba(255, 198, 110, 0.28), transparent 22%),
+      radial-gradient(circle at 78% 32%, rgba(120, 190, 255, 0.24), transparent 24%),
+      linear-gradient(180deg, #0c121e 0%, #161d2b 45%, #12151a 46%, #0b0d10 100%);
+  }
+
+  .shell:not(.pure-glasses-mode) .glasses-stage.bg-night .hud-viewport {
+    mix-blend-mode: screen;
+    background: transparent;
+  }
+
+  .shell:not(.pure-glasses-mode) .sim-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: 268px;
+    max-width: 100%;
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 13px;
+  }
+}
+
+/* ============================================================================
+   Common HUD Controls & Unmistakable Focus Feedback
+   ============================================================================ */
+
+.hud-btn {
+  appearance: none;
+  border: 1.5px solid var(--hud-border);
+  background: var(--hud-surface);
+  color: var(--hud-text);
+  font-family: var(--hud-font-body);
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: var(--hud-radius-md);
+  padding: 10px 14px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: transform 0.12s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  outline: none;
+}
+
+.hud-btn:hover {
+  background: var(--hud-surface-elevated);
+  border-color: var(--hud-border-strong);
+}
+
+.hud-btn:focus-visible,
+.hud-btn:focus,
+.hud-item:focus-visible,
+.hud-item:focus,
+.hud-input:focus-visible,
+.hud-input:focus,
+.mode-chip:focus-visible,
+.mode-chip:focus {
+  outline: none;
+  border-color: var(--hud-focus-ring) !important;
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, 0.92), 0 0 18px rgba(255, 255, 255, 0.28);
+  transform: scale(1.015);
+}
+
+.hud-btn:active {
+  transform: scale(0.98);
+}
+
+.hud-btn--primary {
+  background: var(--hud-accent);
+  border-color: var(--hud-accent);
+  color: #03150e;
+  font-weight: 700;
+}
+
+.hud-btn--primary:hover {
+  background: #1ff0b0;
+}
+
+.hud-btn--danger {
+  border-color: rgba(255, 90, 95, 0.45);
+  color: #ff8a8e;
+}
+
+.hud-btn--active {
+  background: var(--hud-accent-dim);
+  border-color: var(--hud-accent);
+  color: var(--hud-accent);
+}
+
+/* ============================================================================
+   HOME SCREEN (600x600)
+   ============================================================================ */
+
+.screen {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.hud-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.hud-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hud-brand-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--hud-accent-dim);
+  border: 1.5px solid var(--hud-accent);
+  color: var(--hud-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hud-title {
+  margin: 0;
+  font-family: var(--hud-font-display);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-surface);
+  color: var(--hud-text-secondary);
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hud-accent);
+}
+
+.status-dot--demo {
+  background: var(--hud-sky);
+}
+
+.status-dot--warn {
+  background: var(--hud-amber);
+}
+
+/* Travel mode selector */
+.mode-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.mode-chip {
+  appearance: none;
+  border: 1.5px solid var(--hud-border);
+  background: var(--hud-surface);
+  color: var(--hud-text-secondary);
+  border-radius: var(--hud-radius-sm);
+  padding: 8px 6px;
+  font-family: var(--hud-font-body);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.mode-chip.is-selected {
+  background: var(--hud-accent-dim);
+  border-color: var(--hud-accent);
+  color: var(--hud-text);
+}
+
+/* Search bar */
+.search-form {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hud-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--hud-surface);
+  border: 1.5px solid var(--hud-border);
+  border-radius: var(--hud-radius-md);
+  padding: 11px 14px;
+  color: var(--hud-text);
+  font-family: var(--hud-font-body);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.hud-input::placeholder {
+  color: var(--hud-text-muted);
+}
+
+/* Scrollable single-axis list (Meta MRBD recommended pattern) */
+.list-region {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 3px;
+  scrollbar-width: none;
+}
+
+.list-region::-webkit-scrollbar {
+  display: none;
+}
+
+.section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--hud-text-muted);
+  margin: 2px 0 0 2px;
+}
+
+.hud-item {
+  width: 100%;
+  text-align: left;
+  appearance: none;
+  border: 1.5px solid var(--hud-border);
+  background: var(--hud-surface);
+  color: var(--hud-text);
+  border-radius: var(--hud-radius-md);
+  padding: 11px 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  transition: transform 0.12s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.hud-item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hud-item-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--hud-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-item-sub {
+  font-size: 12.5px;
+  color: var(--hud-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-item-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--hud-text-secondary);
+}
+
+.hud-item-tag--accent {
+  background: var(--hud-accent-dim);
+  color: var(--hud-accent);
+}
+
+.dock-footer {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  flex-shrink: 0;
+  padding-top: 4px;
+}
+
+.hud-toast {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: 78px;
+  z-index: 20;
+  background: #141920;
+  border: 1.5px solid var(--hud-border-strong);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--hud-text);
+  text-align: center;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.hud-toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* ============================================================================
+   NAVIGATION HUD SCREEN (600x600)
+   ============================================================================ */
+
+.nav-screen {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+/* Primary turn-by-turn banner */
+.maneuver-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: var(--hud-surface);
+  border: 1.5px solid var(--hud-border-strong);
+  border-radius: var(--hud-radius-lg);
+  padding: 14px 16px;
+  flex-shrink: 0;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.maneuver-card.is-imminent {
+  border-color: var(--hud-amber);
+  background: rgba(40, 28, 8, 0.9);
+}
+
+.maneuver-card.is-arrived {
+  border-color: var(--hud-accent);
+  background: rgba(6, 36, 26, 0.9);
+}
+
+.maneuver-arrow {
+  width: 72px;
+  height: 72px;
+  flex: 0 0 72px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.maneuver-card.is-imminent .maneuver-arrow {
+  background: var(--hud-amber-dim);
+  color: var(--hud-amber);
+}
+
+.maneuver-card.is-arrived .maneuver-arrow {
+  background: var(--hud-accent-dim);
+  color: var(--hud-accent);
+}
+
+.maneuver-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.maneuver-dist-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.maneuver-distance {
+  font-family: var(--hud-font-display);
+  font-size: 40px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+}
+
+.maneuver-card.is-imminent .maneuver-distance {
+  color: var(--hud-amber);
+}
+
+.maneuver-unit {
+  font-size: 20px;
+  font-weight: 600;
+  margin-left: 4px;
+  color: var(--hud-text-secondary);
+}
+
+.maneuver-instruction {
+  font-size: 16.5px;
+  line-height: 1.25;
+  font-weight: 600;
+  color: var(--hud-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Secondary "Then" preview pill */
+.then-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: var(--hud-radius-sm);
+  background: rgba(16, 20, 24, 0.78);
+  border: 1px solid var(--hud-border);
+  font-size: 13px;
+  color: var(--hud-text-secondary);
+  flex-shrink: 0;
+}
+
+.then-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.then-badge {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--hud-accent);
+  flex-shrink: 0;
+}
+
+.then-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Optical Canvas Mini-Map Container */
+.minimap-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 170px;
+  border-radius: var(--hud-radius-lg);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #000000;
+  overflow: hidden;
+}
+
+.minimap-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.minimap-overlay-badge {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: var(--hud-text-secondary);
+  pointer-events: none;
+}
+
+.minimap-overlay-badge--warn {
+  border-color: var(--hud-amber);
+  color: var(--hud-amber);
+}
+
+/* Telemetry bar */
+.telemetry-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 4px 2px;
+  flex-shrink: 0;
+}
+
+.telemetry-eta {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-time {
+  font-family: var(--hud-font-display);
+  font-size: 21px;
+  font-weight: 700;
+  color: var(--hud-accent);
+}
+
+.telemetry-meta {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--hud-text-secondary);
+}
+
+.telemetry-dest {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hud-text-muted);
+  max-width: 185px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Docked 4-button action rail */
+.nav-dock {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.nav-dock .hud-btn {
+  padding: 10px 6px;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+/* ============================================================================
+   STEPS LIST & SETTINGS SCREENS
+   ============================================================================ */
+
+.step-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--hud-radius-md);
+  background: var(--hud-surface);
+  border: 1.5px solid var(--hud-border);
+  width: 100%;
+  text-align: left;
+  color: var(--hud-text);
+  cursor: pointer;
+}
+
+.step-row.is-current {
+  border-color: var(--hud-accent);
+  background: var(--hud-accent-dim);
+}
+
+.step-row.is-done {
+  opacity: 0.45;
+}
+
+.step-row-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hud-text);
+}
+
+.step-row-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.step-row-instr {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.step-row-dist {
+  font-size: 12px;
+  color: var(--hud-text-secondary);
+  margin-top: 2px;
+}
+
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--hud-surface);
+  border: 1.5px solid var(--hud-border);
+  border-radius: var(--hud-radius-md);
+  padding: 12px 14px;
+}
+
+.settings-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hud-text-secondary);
+}
+
+.settings-help {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--hud-text-muted);
+  margin: 0;
+}
+
+.settings-row-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* ============================================================================
+   DESKTOP SIMULATOR SIDEBAR (Hidden on Meta Ray-Ban Display glasses)
+   ============================================================================ */
+
+.sim-panel {
+  background: rgba(20, 25, 31, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sim-panel-title {
+  margin: 0;
+  font-family: var(--hud-font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.sim-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  width: 156px;
+  margin: 2px auto;
+}
+
+.sim-dpad-btn {
+  appearance: none;
+  height: 42px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sim-dpad-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.sim-dpad-btn--ok {
+  background: var(--hud-accent-dim);
+  border-color: var(--hud-accent);
+  color: var(--hud-accent);
+  font-size: 12px;
+}
+
+.sim-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sim-chip {
+  flex: 1;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.8);
+  border-radius: 8px;
+  padding: 7px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sim-chip.is-active {
+  background: var(--hud-accent-dim);
+  border-color: var(--hud-accent);
+  color: var(--hud-accent);
+}
+
+.sim-slider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.sim-slider-wrap input[type='range'] {
+  width: 100%;
+  accent-color: var(--hud-accent);
+}
+
+.sim-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.55);
+}
