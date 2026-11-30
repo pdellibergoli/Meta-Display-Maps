@@ -71,6 +71,7 @@ export interface AppSettings {
   travelMode: TravelMode;
   homeAddress: string;
   workAddress: string;
+  syncCode: string;
 }
 
 export interface NavigationSnapshot {

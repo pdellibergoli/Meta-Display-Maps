@@ -5,6 +5,11 @@ const RECENTS_KEY = 'mrbd_maps_hud_recents_v1';
 
 const ENV_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 
+function generateSyncCode(): string {
+  const digits = Math.floor(100 + Math.random() * 900);
+  return `HUD${digits}`;
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   googleApiKey: ENV_API_KEY,
   useDemoMode: ENV_API_KEY.length <= 10,
@@ -14,6 +19,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   travelMode: 'WALKING',
   homeAddress: 'Piazza del Duomo, Milano',
   workAddress: 'Porta Nuova, Milano',
+  syncCode: '',
 };
 
 export interface LoadedSettingsResult {
@@ -22,12 +28,14 @@ export interface LoadedSettingsResult {
 }
 
 /**
- * Loads settings from localStorage and checks URL hash/query (#key=... or ?key=...)
- * so wearers can pass their API Key from smartphone to Meta Ray-Ban Display
- * without typing it on the glasses.
+ * Loads settings from localStorage and checks URL hash/query (#key=...&room=...)
+ * so wearers can pass their API Key + Sync Code from smartphone to Meta Ray-Ban Display
+ * without typing them on the glasses.
  */
 export function loadSettingsWithBootstrap(): LoadedSettingsResult {
   let settings: AppSettings = { ...DEFAULT_SETTINGS };
+  let needsSave = false;
+
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
     if (raw) {
@@ -36,7 +44,6 @@ export function loadSettingsWithBootstrap(): LoadedSettingsResult {
         ...DEFAULT_SETTINGS,
         ...parsed,
       };
-      // If localStorage has no key yet but build-time env key exists, use it
       if (!settings.googleApiKey && ENV_API_KEY.length > 10) {
         settings.googleApiKey = ENV_API_KEY;
         settings.useDemoMode = false;
@@ -44,6 +51,11 @@ export function loadSettingsWithBootstrap(): LoadedSettingsResult {
     }
   } catch {
     settings = { ...DEFAULT_SETTINGS };
+  }
+
+  if (!settings.syncCode || settings.syncCode.trim().length < 3) {
+    settings.syncCode = generateSyncCode();
+    needsSave = true;
   }
 
   let importedFromUrl = false;
@@ -62,12 +74,21 @@ export function loadSettingsWithBootstrap(): LoadedSettingsResult {
       ''
     ).trim();
 
+    const urlRoom = (hashParams.get('room') || searchParams.get('room') || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+
     const urlHome = (hashParams.get('home') || searchParams.get('home') || '').trim();
     const urlWork = (hashParams.get('work') || searchParams.get('work') || '').trim();
 
     if (urlKey.length > 10) {
       settings.googleApiKey = urlKey;
       settings.useDemoMode = false;
+      importedFromUrl = true;
+    }
+    if (urlRoom.length >= 3) {
+      settings.syncCode = urlRoom;
       importedFromUrl = true;
     }
     if (urlHome) {
@@ -81,12 +102,16 @@ export function loadSettingsWithBootstrap(): LoadedSettingsResult {
 
     if (importedFromUrl) {
       saveSettings(settings);
-      // Clean sensitive key out of visible URL bar once persisted to device localStorage
-      const cleanUrl = `${window.location.origin}${window.location.pathname}`;
-      window.history.replaceState({ screen: 'home' }, '', cleanUrl);
+      // Only clean hash/key params (preserve /share?shared_... if present)
+      if (!searchParams.has('shared_text') && !searchParams.has('shared_url') && !searchParams.has('shared_title')) {
+        const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+        window.history.replaceState({ screen: 'home' }, '', cleanUrl);
+      }
+    } else if (needsSave) {
+      saveSettings(settings);
     }
   } catch {
-    // Ignore URL parsing or restricted history errors
+    if (needsSave) saveSettings(settings);
   }
 
   return { settings, importedFromUrl };
@@ -97,10 +122,13 @@ export function loadSettings(): AppSettings {
 }
 
 export function buildGlassesLaunchUrl(settings: AppSettings): string {
-  const base = `${window.location.origin}${window.location.pathname}`;
+  const base = `${window.location.origin}/`;
   const params = new URLSearchParams();
   if (settings.googleApiKey.trim()) {
     params.set('key', settings.googleApiKey.trim());
+  }
+  if (settings.syncCode.trim().length >= 3) {
+    params.set('room', settings.syncCode.trim().toUpperCase());
   }
   if (settings.homeAddress.trim() && settings.homeAddress !== DEFAULT_SETTINGS.homeAddress) {
     params.set('home', settings.homeAddress.trim());

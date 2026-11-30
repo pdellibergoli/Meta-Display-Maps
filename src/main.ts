@@ -17,6 +17,14 @@ import { computeGoogleRoute, loadGoogleMapsApi, searchGooglePlaces } from './ser
 import { NavigationEngine } from './services/navigationEngine';
 import { WearablesSensors, registerWebMcpTools } from './services/sensors';
 import {
+  GlassesSyncPoller,
+  consumeIncomingPwaShare,
+  looksLikeGoogleMapsShare,
+  resolveSharedGoogleMaps,
+  sendDestinationToGlasses,
+  type IncomingSyncCommand,
+} from './services/shareSync';
+import {
   attachHudKeyboardNavigation,
   focusInitialControl,
   moveSpatialFocus,
@@ -49,9 +57,11 @@ class MetaMapsHudApp {
   private isRouting = false;
   private previewBackdrop: 'black' | 'daylight' | 'night' = 'night';
   private pureGlassesMode = false;
+  private sharedBanner: { label: string; address: string; status: string } | null = null;
 
   private sensors: WearablesSensors;
   private navEngine: NavigationEngine;
+  private syncPoller: GlassesSyncPoller;
   private latestSnapshot: NavigationSnapshot | null = null;
   private miniMap: HudMiniMapRenderer | null = null;
   private googleMapHud: GoogleMapHudRenderer | null = null;
@@ -75,6 +85,7 @@ class MetaMapsHudApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    const incomingShare = consumeIncomingPwaShare();
     const boot = loadSettingsWithBootstrap();
     this.settings = boot.settings;
     this.importedKeyFromUrl = boot.importedFromUrl;
@@ -99,18 +110,37 @@ class MetaMapsHudApp {
       },
     });
 
+    this.syncPoller = new GlassesSyncPoller((cmd) => {
+      void this.handleIncomingGlassesCommand(cmd);
+    });
+
     this.mountShell();
     this.setupHistoryAndInput();
     this.setupWebMcp();
     this.renderScreen(true);
 
     if (this.importedKeyFromUrl) {
-      this.showToast('API Key importata · Google Maps Live attivo');
+      this.showToast(`Config importata · Sync ${this.settings.syncCode}`);
+    }
+
+    // Register lightweight Service Worker for Android PWA Web Share Target
+    if ('serviceWorker' in navigator && window.location.protocol === 'https:') {
+      navigator.serviceWorker.register('/sw.js').catch(() => {
+        // Non-critical if SW registration is unavailable
+      });
     }
 
     // Start background GPS watch silently if already live-capable
     if (!this.settings.useDemoMode && this.settings.googleApiKey) {
       this.startLiveSensors();
+    }
+
+    // Start live sync listener for paired phone <-> glasses handoff
+    this.syncPoller.start(this.settings.syncCode);
+
+    // Process incoming Android Google Maps Share Target if opened via /share
+    if (incomingShare) {
+      void this.handleIncomingPwaShare(incomingShare);
     }
   }
 
@@ -174,6 +204,7 @@ class MetaMapsHudApp {
 
     window.addEventListener('beforeunload', () => {
       this.webMcpController?.abort();
+      this.syncPoller.stop();
       this.sensors.destroy();
       this.navEngine.stop();
     });
@@ -303,12 +334,144 @@ class MetaMapsHudApp {
     }
   }
 
+  private async handleIncomingPwaShare(share: {
+    title: string;
+    text: string;
+    url: string;
+  }): Promise<void> {
+    const raw = [share.text, share.url].filter(Boolean).join(' ').trim();
+    this.sharedBanner = {
+      label: share.title || 'Link Google Maps condiviso',
+      address: 'Risoluzione link e invio agli occhiali…',
+      status: 'invio',
+    };
+    this.renderScreen(false);
+
+    const parsed = await resolveSharedGoogleMaps(raw, share.title);
+    if (!parsed) {
+      this.sharedBanner = {
+        label: 'Link non riconosciuto',
+        address: 'Condividi un luogo o un percorso da Google Maps',
+        status: 'errore',
+      };
+      this.showToast('Impossibile leggere il link condiviso');
+      this.renderScreen(false);
+      return;
+    }
+
+    if (parsed.travelMode) {
+      this.settings.travelMode = parsed.travelMode;
+      saveSettings(this.settings);
+    }
+
+    const place: SavedPlace = {
+      id: `shared-${Date.now()}`,
+      label: parsed.label,
+      address: parsed.address,
+      category: 'search',
+      location: parsed.location,
+    };
+    this.searchResults = [place];
+
+    // Push live to paired Meta Ray-Ban Display glasses
+    const sent = await sendDestinationToGlasses(this.settings.syncCode, {
+      label: parsed.label,
+      address: parsed.address,
+      location: parsed.location,
+      travelMode: parsed.travelMode ?? this.settings.travelMode,
+    });
+
+    if (sent.ok) {
+      this.syncPoller.markHandled(Date.now() + 2000);
+      this.sharedBanner = {
+        label: parsed.label,
+        address: `Inviato agli occhiali (Codice ${this.settings.syncCode})`,
+        status: 'inviato',
+      };
+      this.showToast(`Inviato agli occhiali: ${parsed.label}`);
+    } else {
+      this.sharedBanner = {
+        label: parsed.label,
+        address: sent.error || 'Pronto: tocca per avviare qui',
+        status: 'locale',
+      };
+      this.showToast(sent.error || 'Link pronto');
+    }
+    this.renderScreen(false);
+  }
+
+  private async handleIncomingGlassesCommand(cmd: IncomingSyncCommand): Promise<void> {
+    if (cmd.travelMode) {
+      this.settings.travelMode = cmd.travelMode;
+      saveSettings(this.settings);
+    }
+
+    const place: SavedPlace = {
+      id: `sync-${cmd.id}`,
+      label: cmd.label,
+      address: cmd.address || cmd.label,
+      category: 'search',
+      location: cmd.location ?? undefined,
+    };
+
+    this.showToast(`Dal telefono: ${cmd.label}`);
+    this.sensors.speak(`Nuova destinazione ricevuta: ${cmd.label}`, `sync-${cmd.id}`, this.settings.voiceEnabled);
+    await this.startPlaceNavigation(place);
+  }
+
+  private async sendPlaceToGlasses(place: SavedPlace): Promise<void> {
+    this.showToast(`Invio "${place.label}" agli occhiali…`);
+    const res = await sendDestinationToGlasses(this.settings.syncCode, {
+      label: place.label,
+      address: place.address,
+      location: place.location,
+      travelMode: this.settings.travelMode,
+    });
+    if (res.ok) {
+      this.syncPoller.markHandled(Date.now() + 2000);
+      this.showToast(`Inviato agli occhiali (${this.settings.syncCode})!`);
+    } else {
+      this.showToast(res.error || 'Errore invio agli occhiali');
+    }
+  }
+
   private async handleSearchSubmit(query: string): Promise<void> {
     const trimmed = query.trim();
     this.searchQuery = trimmed;
     if (!trimmed) {
       this.searchResults = [];
+      this.sharedBanner = null;
       this.renderScreen(false);
+      return;
+    }
+
+    // Detect pasted Google Maps URL / share text (works even for maps.app.goo.gl!)
+    if (looksLikeGoogleMapsShare(trimmed)) {
+      this.isSearching = true;
+      this.renderScreen(false);
+      try {
+        const parsed = await resolveSharedGoogleMaps(trimmed);
+        if (parsed) {
+          if (parsed.travelMode) {
+            this.settings.travelMode = parsed.travelMode;
+            saveSettings(this.settings);
+          }
+          const place: SavedPlace = {
+            id: `maps-link-${Date.now()}`,
+            label: parsed.label,
+            address: parsed.address,
+            category: 'search',
+            location: parsed.location,
+          };
+          this.searchResults = [place];
+          this.showToast(`Link Google Maps riconosciuto: ${parsed.label}`);
+        } else {
+          this.showToast('Link Google Maps non riconosciuto');
+        }
+      } finally {
+        this.isSearching = false;
+        this.renderScreen(false);
+      }
       return;
     }
 
@@ -545,7 +708,7 @@ class MetaMapsHudApp {
             id="dest-search-input"
             class="hud-input"
             type="search"
-            placeholder="${liveReady ? 'Cerca su Google Maps…' : 'Cerca luogo (o avvia demo sotto)…'}"
+            placeholder="${liveReady ? 'Cerca o incolla link Google Maps…' : 'Cerca luogo o incolla link Maps…'}"
             value="${this.escapeAttr(this.searchQuery)}"
             autocomplete="off"
           />
@@ -554,34 +717,53 @@ class MetaMapsHudApp {
           </button>
         </form>
 
-        <div class="section-label">${listHeading}</div>
+        ${
+          this.sharedBanner
+            ? `<div class="then-strip" style="padding:8px 12px;">
+                 <div class="then-left">
+                   <span class="then-badge">${this.sharedBanner.status === 'inviato' ? 'OCCHIALI ✓' : 'MAPS'}</span>
+                   <span class="then-text"><strong>${this.escapeHtml(this.sharedBanner.label)}</strong> · ${this.escapeHtml(this.sharedBanner.address)}</span>
+                 </div>
+               </div>`
+            : ''
+        }
+
+        <div class="section-label">${listHeading} · Sync ${this.escapeHtml(this.settings.syncCode)}</div>
 
         <div class="list-region" id="places-list">
           ${listItems
             .map(
               (place, idx) => `
-                <button
-                  type="button"
-                  class="hud-item"
-                  data-place-idx="${idx}"
-                  ${idx === 0 ? 'data-initial-focus="true"' : ''}
-                >
-                  <span class="hud-item-main">
-                    <span class="hud-item-title">${this.escapeHtml(place.label)}</span>
-                    <span class="hud-item-sub">${this.escapeHtml(place.address)}</span>
-                  </span>
-                  <span class="hud-item-tag ${place.category === 'demo' ? 'hud-item-tag--accent' : ''}">
-                    ${
-                      place.category === 'demo'
-                        ? 'DEMO'
-                        : place.category === 'home'
-                          ? 'CASA'
-                          : place.category === 'work'
-                            ? 'LAVORO'
-                            : 'VAI'
-                    }
-                  </span>
-                </button>
+                <div style="display:flex;gap:7px;align-items:stretch;">
+                  <button
+                    type="button"
+                    class="hud-item"
+                    style="flex:1;min-width:0;"
+                    data-place-idx="${idx}"
+                    ${idx === 0 ? 'data-initial-focus="true"' : ''}
+                  >
+                    <span class="hud-item-main">
+                      <span class="hud-item-title">${this.escapeHtml(place.label)}</span>
+                      <span class="hud-item-sub">${this.escapeHtml(place.address)}</span>
+                    </span>
+                    <span class="hud-item-tag ${place.category === 'demo' ? 'hud-item-tag--accent' : ''}">
+                      ${
+                        place.category === 'demo'
+                          ? 'DEMO'
+                          : place.category === 'home'
+                            ? 'CASA'
+                            : place.category === 'work'
+                              ? 'LAVORO'
+                              : 'VAI'
+                      }
+                    </span>
+                  </button>
+                  ${
+                    this.searchResults.length > 0
+                      ? `<button type="button" class="hud-btn hud-btn--active" style="flex:0 0 auto;padding:0 11px;font-size:12px;" data-send-idx="${idx}" title="Invia agli occhiali">Occhiali</button>`
+                      : ''
+                  }
+                </div>
               `,
             )
             .join('')}
@@ -623,6 +805,17 @@ class MetaMapsHudApp {
         const item = listItems[idx];
         if (item) {
           void this.startPlaceNavigation(item);
+        }
+      });
+    });
+
+    // Wire 1-tap Send to Glasses buttons
+    this.hudEl.querySelectorAll<HTMLButtonElement>('[data-send-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.sendIdx);
+        const item = listItems[idx];
+        if (item) {
+          void this.sendPlaceToGlasses(item);
         }
       });
     });
@@ -925,11 +1118,25 @@ class MetaMapsHudApp {
           </div>
 
           <div class="settings-card">
+            <label class="settings-label" for="input-sync-code">Codice Sync Telefono ↔ Occhiali</label>
+            <input
+              id="input-sync-code"
+              class="hud-input"
+              type="text"
+              placeholder="Es. PAOLO1"
+              value="${this.escapeAttr(this.settings.syncCode)}"
+            />
+            <p class="settings-help">
+              Usa lo stesso codice su telefono e occhiali: condividendo da Google Maps su Android la navigazione parte subito sugli occhiali.
+            </p>
+          </div>
+
+          <div class="settings-card">
             <div class="settings-row-inline">
               <div>
-                <div class="settings-label">Passa API Key agli occhiali</div>
+                <div class="settings-label">Passa tutto agli occhiali (Key + Sync)</div>
                 <p class="settings-help">
-                  Genera l’URL con <code>#key=...</code> (non inviata al server) da incollare in Meta AI → Web Apps.
+                  Copia l’URL con <code>#key=...&amp;room=...</code> e incollalo in Meta AI → Web Apps.
                 </p>
               </div>
               <button type="button" class="hud-btn hud-btn--active" id="btn-copy-glasses-url">
@@ -1010,11 +1217,12 @@ class MetaMapsHudApp {
     `;
 
     const keyInputEl = document.getElementById('input-api-key') as HTMLInputElement;
+    const syncInputEl = document.getElementById('input-sync-code') as HTMLInputElement;
     const homeInputEl = document.getElementById('input-home-addr') as HTMLInputElement;
     const workInputEl = document.getElementById('input-work-addr') as HTMLInputElement;
 
     // Keep typed values live in state and scroll comfortably into view when virtual keyboard opens
-    [keyInputEl, homeInputEl, workInputEl].forEach((el) => {
+    [keyInputEl, syncInputEl, homeInputEl, workInputEl].forEach((el) => {
       el?.addEventListener('focus', () => {
         window.setTimeout(() => {
           el.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -1024,6 +1232,9 @@ class MetaMapsHudApp {
 
     keyInputEl?.addEventListener('input', () => {
       this.settings.googleApiKey = keyInputEl.value;
+    });
+    syncInputEl?.addEventListener('input', () => {
+      this.settings.syncCode = syncInputEl.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
     });
     homeInputEl?.addEventListener('input', () => {
       this.settings.homeAddress = homeInputEl.value;
@@ -1036,15 +1247,13 @@ class MetaMapsHudApp {
 
     document.getElementById('btn-copy-glasses-url')?.addEventListener('click', async () => {
       const trimmedKey = keyInputEl.value.trim();
-
-      if (trimmedKey.length < 10) {
-        this.showToast('Inserisci prima la Google Maps API Key');
-        return;
-      }
+      const cleanedSync =
+        syncInputEl.value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') || this.settings.syncCode;
 
       const tempSettings: AppSettings = {
         ...this.settings,
         googleApiKey: trimmedKey,
+        syncCode: cleanedSync,
         homeAddress: homeInputEl.value.trim() || this.settings.homeAddress,
         workAddress: workInputEl.value.trim() || this.settings.workAddress,
       };
@@ -1052,7 +1261,7 @@ class MetaMapsHudApp {
 
       try {
         await navigator.clipboard.writeText(launchUrl);
-        this.showToast('URL con API Key copiato! Incollalo in Meta AI → Web Apps');
+        this.showToast(`URL copiato (Sync ${cleanedSync})! Incollalo in Meta AI → Web Apps`);
       } catch {
         window.prompt('Copia questo URL e incollalo in Meta AI → Web Apps:', launchUrl);
       }
@@ -1077,22 +1286,23 @@ class MetaMapsHudApp {
     });
 
     document.getElementById('btn-save-settings')?.addEventListener('click', () => {
-      const keyInput = document.getElementById('input-api-key') as HTMLInputElement;
-      const homeInput = document.getElementById('input-home-addr') as HTMLInputElement;
-      const workInput = document.getElementById('input-work-addr') as HTMLInputElement;
-      const newKey = keyInput.value.trim();
+      const newKey = keyInputEl.value.trim();
+      const newSync =
+        syncInputEl.value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') || this.settings.syncCode;
 
       this.settings.googleApiKey = newKey;
-      this.settings.homeAddress = homeInput.value.trim() || 'Piazza del Duomo, Milano';
-      this.settings.workAddress = workInput.value.trim() || 'Porta Nuova, Milano';
+      this.settings.syncCode = newSync.length >= 3 ? newSync : this.settings.syncCode;
+      this.settings.homeAddress = homeInputEl.value.trim() || 'Piazza del Duomo, Milano';
+      this.settings.workAddress = workInputEl.value.trim() || 'Porta Nuova, Milano';
 
       if (newKey.length > 10 && this.settings.useDemoMode) {
         this.settings.useDemoMode = false;
-        this.showToast('API Key salvata · Modalità Google Maps Live attiva');
+        this.showToast(`Salvato · Live GPS & Sync ${this.settings.syncCode}`);
       } else {
-        this.showToast('Configurazione salvata');
+        this.showToast(`Configurazione salvata · Sync ${this.settings.syncCode}`);
       }
       saveSettings(this.settings);
+      this.syncPoller.start(this.settings.syncCode);
       this.applyScreen('home', true);
     });
 

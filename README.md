@@ -35,6 +35,17 @@ Apri l'URL in Chrome desktop: su schermi grandi compare automaticamente il **Sim
    - **Opzione A (più veloce — via URL `#key=...`)**: apri l'app sul telefono → **API Key & Impostazioni**, incolla la chiave e tocca **Copia URL**. Poi incolla quell'URL (`https://tuo-dominio/#key=AIzaSy...`) in **Meta AI → Web Apps → Connetti Web App**. Al primo avvio sugli occhiali la chiave viene salvata automaticamente nella memoria degli occhiali e rimossa dalla barra URL.
    - **Opzione B (automatica su tutti i dispositivi)**: imposta la variabile d'ambiente `VITE_GOOGLE_MAPS_API_KEY=AIzaSy...` nelle impostazioni del tuo host di deploy (es. Vercel / Netlify) e rifai il deploy (la chiave resta comunque protetta dalla restrizione *HTTP referrers* sul tuo dominio).
 
+## Condividi da Google Maps (Android → Occhiali live)
+
+L'app include una **PWA Android (`Web Share Target`)** e due API serverless Vercel (`/api/resolve-maps` e `/api/sync`):
+
+1. **Installa Maps HUD su Android**: apri la tua Web App Vercel in **Chrome su Android**, tocca il menu `⋮` → **Installa app** (o *Aggiungi a schermata Home*). In questo modo **Maps HUD** comparirà nel menu **Condividi** di Android.
+2. **Abbina Telefono e Occhiali**: in **Impostazioni** imposta un **Codice Sync** a scelta (es. `PAOLO1`), premi **Copia URL** e incolla l'URL nell'app **Meta AI → Web Apps** (così occhiali e telefono condividono sia API Key sia Codice Sync).
+3. **Condividi da Google Maps**: apri **Google Maps** su Android, scegli una destinazione o calcola un percorso, tocca **Condividi → Maps HUD**.
+   - `/api/resolve-maps` espande automaticamente anche i link brevi `maps.app.goo.gl`, estraendo destinazione, coordinate e mezzo di trasporto.
+   - `/api/sync` invia il percorso agli occhiali, che avviano automaticamente la navigazione entro 2–3 secondi.
+   - *(Opzionale per persistenza cloud multi-istanza su Vercel: collega **Upstash Redis** dal tab Storage di Vercel, che imposta automaticamente `KV_REST_API_URL` e `KV_REST_API_TOKEN`.)*
+
 ## Deploy e installazione su Meta Ray-Ban Display
 
 Meta Ray-Ban Display richiede un URL pubblico **HTTPS**.
