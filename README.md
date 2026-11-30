@@ -30,7 +30,10 @@ Apri l'URL in Chrome desktop: su schermi grandi compare automaticamente il **Sim
    - **Routes API** (e/o **Directions API**)
    - **Places API (New)**
 3. Crea una **API Key** e limitane l'uso tramite *HTTP referrers* al tuo dominio HTTPS di deploy.
-4. Nell'app, apri **API Key & Impostazioni**, incolla la chiave e salva: la modalità **Google Maps Live** si attiverà automaticamente.
+4. **Come passare la API Key agli occhiali (senza digitarla sulle lenti)**:
+   Il browser dello smartphone e la WebView dei Meta Ray-Ban Display hanno `localStorage` separati. Puoi usare uno di questi due modi:
+   - **Opzione A (più veloce — via URL `#key=...`)**: apri l'app sul telefono → **API Key & Impostazioni**, incolla la chiave e tocca **Copia URL**. Poi incolla quell'URL (`https://tuo-dominio/#key=AIzaSy...`) in **Meta AI → Web Apps → Connetti Web App**. Al primo avvio sugli occhiali la chiave viene salvata automaticamente nella memoria degli occhiali e rimossa dalla barra URL.
+   - **Opzione B (automatica su tutti i dispositivi)**: imposta la variabile d'ambiente `VITE_GOOGLE_MAPS_API_KEY=AIzaSy...` nelle impostazioni del tuo host di deploy (es. Vercel / Netlify) e rifai il deploy (la chiave resta comunque protetta dalla restrizione *HTTP referrers* sul tuo dominio).
 
 ## Deploy e installazione su Meta Ray-Ban Display
 

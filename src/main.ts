@@ -20,7 +20,13 @@ import {
   focusInitialControl,
   moveSpatialFocus,
 } from './services/spatialNav';
-import { addRecentPlace, loadRecents, loadSettings, saveSettings } from './services/storage';
+import {
+  addRecentPlace,
+  buildGlassesLaunchUrl,
+  loadRecents,
+  loadSettingsWithBootstrap,
+  saveSettings,
+} from './services/storage';
 
 const TRAVEL_MODES: TravelMode[] = ['WALKING', 'DRIVING', 'BICYCLING', 'TRANSIT'];
 
@@ -32,7 +38,8 @@ class MetaMapsHudApp {
   private toastEl!: HTMLElement;
   private simSidebarEl!: HTMLElement;
 
-  private settings: AppSettings = loadSettings();
+  private settings: AppSettings;
+  private importedKeyFromUrl = false;
   private recents: SavedPlace[] = loadRecents();
   private screen: AppScreen = 'home';
   private searchQuery = '';
@@ -66,6 +73,10 @@ class MetaMapsHudApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    const boot = loadSettingsWithBootstrap();
+    this.settings = boot.settings;
+    this.importedKeyFromUrl = boot.importedFromUrl;
+
     this.sensors = new WearablesSensors(() => {
       if (this.screen === 'home' || this.screen === 'settings') {
         this.renderScreen(false);
@@ -92,6 +103,10 @@ class MetaMapsHudApp {
     this.setupHistoryAndInput();
     this.setupWebMcp();
     this.renderScreen(true);
+
+    if (this.importedKeyFromUrl) {
+      this.showToast('API Key importata · Google Maps Live attivo');
+    }
 
     // Start background GPS watch silently if already live-capable
     if (!this.settings.useDemoMode && this.settings.googleApiKey) {
@@ -832,8 +847,22 @@ class MetaMapsHudApp {
               data-initial-focus="true"
             />
             <p class="settings-help">
-              Salvata solo in locale sul dispositivo (localStorage). Abilita Maps JavaScript API + Routes API (o Directions) + Places API.
+              Il browser del telefono e quello degli occhiali hanno memorie separate. Inserisci la chiave qui da telefono, poi copia l’URL sotto e incollalo nell’app Meta AI → Web Apps.
             </p>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-row-inline">
+              <div>
+                <div class="settings-label">Passa API Key agli occhiali</div>
+                <p class="settings-help">
+                  Genera l’URL con <code>#key=...</code> (non inviata al server) da incollare in Meta AI → Web Apps.
+                </p>
+              </div>
+              <button type="button" class="hud-btn hud-btn--active" id="btn-copy-glasses-url">
+                Copia URL
+              </button>
+            </div>
           </div>
 
           <div class="settings-card">
@@ -892,6 +921,33 @@ class MetaMapsHudApp {
     `;
 
     document.getElementById('btn-settings-back')?.addEventListener('click', () => this.goBack());
+
+    document.getElementById('btn-copy-glasses-url')?.addEventListener('click', async () => {
+      const keyInput = document.getElementById('input-api-key') as HTMLInputElement;
+      const homeInput = document.getElementById('input-home-addr') as HTMLInputElement;
+      const workInput = document.getElementById('input-work-addr') as HTMLInputElement;
+      const trimmedKey = keyInput.value.trim();
+
+      if (trimmedKey.length < 10) {
+        this.showToast('Inserisci prima la Google Maps API Key');
+        return;
+      }
+
+      const tempSettings: AppSettings = {
+        ...this.settings,
+        googleApiKey: trimmedKey,
+        homeAddress: homeInput.value.trim() || this.settings.homeAddress,
+        workAddress: workInput.value.trim() || this.settings.workAddress,
+      };
+      const launchUrl = buildGlassesLaunchUrl(tempSettings);
+
+      try {
+        await navigator.clipboard.writeText(launchUrl);
+        this.showToast('URL con API Key copiato! Incollalo in Meta AI → Web Apps');
+      } catch {
+        window.prompt('Copia questo URL e incollalo in Meta AI → Web Apps:', launchUrl);
+      }
+    });
 
     document.getElementById('btn-toggle-demo')?.addEventListener('click', () => {
       const keyInput = document.getElementById('input-api-key') as HTMLInputElement;
