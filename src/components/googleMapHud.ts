@@ -94,6 +94,7 @@ export class GoogleMapHudRenderer {
   private routeCasing: any = null;
   private routeCore: any = null;
   private turnCircle: any = null;
+  private accuracyCircle: any = null;
   private destMarker: any = null;
   private routeId: string | null = null;
   private renderedRot = 0;
@@ -136,6 +137,11 @@ export class GoogleMapHudRenderer {
     if (!maps?.Map) return false;
 
     if (!this.map) {
+      // Ensure container is visible before creating Google Map so viewport isn't measured as 0x0
+      if (this.container.style.display === 'none') {
+        this.container.style.display = 'block';
+      }
+
       const zoom = route.travelMode === 'DRIVING' ? 17 : 18;
       this.map = new maps.Map(this.mapEl, {
         center: initialPos,
@@ -149,6 +155,27 @@ export class GoogleMapHudRenderer {
       });
       this.lastCenterLat = initialPos.lat;
       this.lastCenterLng = initialPos.lng;
+
+      // Subtle GPS accuracy halo anchored to real coordinates
+      this.accuracyCircle = new maps.Circle({
+        map: this.map,
+        center: initialPos,
+        radius: 12,
+        fillColor: '#4285F4',
+        fillOpacity: 0.16,
+        strokeColor: '#8AB4F8',
+        strokeOpacity: 0.45,
+        strokeWeight: 1,
+        zIndex: 9,
+      });
+
+      // Trigger resize after first layout frame to guarantee exact center alignment
+      requestAnimationFrame(() => {
+        if (this.map && maps.event?.trigger) {
+          maps.event.trigger(this.map, 'resize');
+          this.map.setCenter({ lat: this.lastCenterLat, lng: this.lastCenterLng });
+        }
+      });
     }
 
     if (this.routeId !== route.id) {
@@ -231,7 +258,7 @@ export class GoogleMapHudRenderer {
       this.rotInit = true;
     } else {
       const delta = shortestAngleDelta(this.renderedRot, targetRot);
-      this.renderedRot = normalizeAngle(this.renderedRot + delta * 0.22);
+      this.renderedRot = normalizeAngle(this.renderedRot + delta * 0.28);
     }
 
     // Rotate the oversized map container so heading points straight up
@@ -245,13 +272,22 @@ export class GoogleMapHudRenderer {
     this.compassNeedleEl.style.transform = `rotate(${-this.renderedRot.toFixed(1)}deg)`;
     this.compassLabelEl.textContent = orientation === 'heading-up' ? 'BUSSOLA' : 'NORD';
 
-    // Pan Google Map smoothly when coordinate changes meaningfully
+    // Pan Google Map smoothly on every real position update
     const dLat = Math.abs(snapshot.position.lat - this.lastCenterLat);
     const dLng = Math.abs(snapshot.position.lng - this.lastCenterLng);
-    if (dLat > 0.000005 || dLng > 0.000005) {
+    if (dLat > 1e-6 || dLng > 1e-6) {
       this.lastCenterLat = snapshot.position.lat;
       this.lastCenterLng = snapshot.position.lng;
       this.map.setCenter(snapshot.position);
+    }
+
+    // Update live accuracy halo centered on actual GPS coordinates
+    if (this.accuracyCircle) {
+      this.accuracyCircle.setCenter(snapshot.position);
+      const radius = snapshot.accuracyMeters
+        ? Math.max(6, Math.min(40, snapshot.accuracyMeters))
+        : 10;
+      this.accuracyCircle.setRadius(radius);
     }
 
     // Update next turn highlight circle
@@ -277,6 +313,7 @@ export class GoogleMapHudRenderer {
     this.routeCasing?.setMap(null);
     this.routeCore?.setMap(null);
     this.turnCircle?.setMap(null);
+    this.accuracyCircle?.setMap(null);
     this.destMarker?.setMap(null);
     this.map = null;
     this.container.innerHTML = '';

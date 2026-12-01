@@ -539,6 +539,8 @@ class MetaMapsHudApp {
     }
 
     // 2. Live Google Maps route
+    // Start continuous GPS immediately inside the user gesture so MRBD/Android grant location reliably
+    this.startLiveSensors();
     this.isRouting = true;
     this.showToast('Calcolo percorso Google Maps…');
     try {
@@ -556,8 +558,7 @@ class MetaMapsHudApp {
 
       this.recents = addRecentPlace(place);
       this.sensors.resetSpeechDedup();
-      this.startLiveSensors();
-      this.navEngine.start(route, false);
+      this.navEngine.start(route, false, this.sensors.lastGps?.position ?? originPos);
       this.navigateScreen('nav');
       this.updateSimControls();
     } catch (err) {
@@ -579,7 +580,7 @@ class MetaMapsHudApp {
         this.latestSnapshot.route.title,
         this.settings.travelMode,
       );
-      this.navEngine.start(updated, false);
+      this.navEngine.start(updated, false, currentPos);
       this.showToast('Percorso ricalcolato');
     } catch {
       // Keep current route if temporary network blip
@@ -919,12 +920,16 @@ class MetaMapsHudApp {
       const mountRealGoogleMap = (): void => {
         if (this.screen !== 'nav' || !document.body.contains(gmapHost)) return;
         const currentSnap = this.latestSnapshot ?? snap;
+        // Make container visible BEFORE creating Google Map so it measures real 660x660 dimensions
+        gmapHost.style.display = 'block';
+        canvas.style.display = 'none';
         const renderer = new GoogleMapHudRenderer(gmapHost);
         if (renderer.initIfReady(currentSnap.route, currentSnap.position)) {
           this.googleMapHud = renderer;
-          gmapHost.style.display = 'block';
-          canvas.style.display = 'none';
           renderer.update(currentSnap, this.settings.mapOrientation);
+        } else {
+          gmapHost.style.display = 'none';
+          canvas.style.display = 'block';
         }
       };
 
@@ -1005,11 +1010,18 @@ class MetaMapsHudApp {
       } else if (snap.arrived) {
         this.navDom.offRouteBadge.textContent = 'DESTINAZIONE RAGGIUNTA';
         this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
+      } else if (!snap.isSimulating && this.sensors.gpsStatus === 'denied') {
+        this.navDom.offRouteBadge.textContent = 'GPS NEGATO · ABILITA POSIZIONE';
+        this.navDom.offRouteBadge.classList.add('minimap-overlay-badge--warn');
+      } else if (!snap.isSimulating && (!snap.lastFixAt || Date.now() - snap.lastFixAt > 12000)) {
+        this.navDom.offRouteBadge.textContent = 'ATTESA SEGNALE GPS…';
+        this.navDom.offRouteBadge.classList.add('minimap-overlay-badge--warn');
+      } else if (!snap.isSimulating) {
+        const acc = snap.accuracyMeters ? ` ±${Math.round(snap.accuracyMeters)}m` : '';
+        this.navDom.offRouteBadge.textContent = `GPS LIVE${acc}`;
+        this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
       } else {
-        const speedLabel = snap.isSimulating ? ` · ${snap.simSpeedMultiplier}×` : '';
-        this.navDom.offRouteBadge.textContent =
-          (this.googleMapHud || snap.route.source === 'google' ? 'GOOGLE MAPS' : 'MAPPA STRADALE') +
-          speedLabel;
+        this.navDom.offRouteBadge.textContent = `DEMO · ${snap.simSpeedMultiplier}×`;
         this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
       }
     }

@@ -80,6 +80,7 @@ export interface NavigationSnapshot {
   headingDeg: number;
   headingSource: 'compass' | 'gps' | 'sim';
   accuracyMeters: number | null;
+  lastFixAt: number | null;
   activeStepIndex: number;
   distanceToNextManeuverMeters: number;
   remainingDistanceMeters: number;

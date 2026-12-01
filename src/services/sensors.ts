@@ -18,6 +18,8 @@ export interface CompassReading {
 /** Manages paired-phone GPS, MRBD head compass orientation, TTS, and WebMCP voice tools. */
 export class WearablesSensors {
   private geoWatchId: number | null = null;
+  private geoWatchdogId: number | null = null;
+  private geoPollInFlight = false;
   private orientationAttached = false;
   private smoothedHeading: number | null = null;
   private lastCompassAt = 0;
@@ -43,6 +45,33 @@ export class WearablesSensors {
     }
   }
 
+  private handleGpsPosition = (pos: GeolocationPosition): void => {
+    const reading: GpsReading = {
+      position: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+      accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+      headingDeg:
+        typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
+          ? normalizeAngle(pos.coords.heading)
+          : null,
+      speedMps:
+        typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed)
+          ? pos.coords.speed
+          : null,
+      timestamp: Date.now(),
+    };
+    this.lastGps = reading;
+    this.setGpsStatus('active');
+    this.onGpsCallback?.(reading);
+  };
+
+  private handleGpsError = (err: GeolocationPositionError): void => {
+    if (err.code === err.PERMISSION_DENIED) {
+      this.setGpsStatus('denied');
+    } else if (!this.lastGps) {
+      this.setGpsStatus('unavailable');
+    }
+  };
+
   public startGps(onReading: (reading: GpsReading) => void): void {
     this.onGpsCallback = onReading;
     if (!('geolocation' in navigator)) {
@@ -50,33 +79,46 @@ export class WearablesSensors {
       return;
     }
 
-    this.stopGps();
-    this.geoWatchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const reading: GpsReading = {
-          position: { lat: pos.coords.latitude, lng: pos.coords.longitude },
-          accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
-          headingDeg:
-            typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
-              ? normalizeAngle(pos.coords.heading)
-              : null,
-          speedMps:
-            typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed)
-              ? pos.coords.speed
-              : null,
-          timestamp: pos.timestamp || Date.now(),
-        };
-        this.lastGps = reading;
-        this.onGpsCallback?.(reading);
-        this.setGpsStatus('active');
-      },
-      (err) => {
-        this.setGpsStatus(err.code === err.PERMISSION_DENIED ? 'denied' : 'unavailable');
-      },
-      {
-        enableHighAccuracy: true,
-      },
-    );
+    // Keep existing watchPosition alive if already running; otherwise start fresh
+    if (this.geoWatchId === null) {
+      this.geoWatchId = navigator.geolocation.watchPosition(
+        this.handleGpsPosition,
+        this.handleGpsError,
+        {
+          enableHighAccuracy: true,
+          maximumAge: 0,
+        },
+      );
+    }
+
+    // Heartbeat fallback: on Meta Ray-Ban Display / Android WebViews, watchPosition can
+    // pause or throttle over Bluetooth. If > 4s elapsed without a fix, trigger a fresh poll.
+    if (this.geoWatchdogId === null) {
+      this.geoWatchdogId = window.setInterval(() => {
+        if (document.visibilityState === 'hidden' || this.gpsStatus === 'denied' || this.geoPollInFlight) {
+          return;
+        }
+        const ageMs = this.lastGps ? Date.now() - this.lastGps.timestamp : Infinity;
+        if (ageMs >= 4000) {
+          this.geoPollInFlight = true;
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              this.geoPollInFlight = false;
+              this.handleGpsPosition(pos);
+            },
+            (err) => {
+              this.geoPollInFlight = false;
+              this.handleGpsError(err);
+            },
+            {
+              enableHighAccuracy: true,
+              maximumAge: 0,
+              timeout: 10000,
+            },
+          );
+        }
+      }, 3000);
+    }
   }
 
   public stopGps(): void {
@@ -84,10 +126,15 @@ export class WearablesSensors {
       navigator.geolocation.clearWatch(this.geoWatchId);
       this.geoWatchId = null;
     }
+    if (this.geoWatchdogId !== null) {
+      window.clearInterval(this.geoWatchdogId);
+      this.geoWatchdogId = null;
+    }
+    this.geoPollInFlight = false;
   }
 
   public async requestOneShotPosition(): Promise<LatLng | null> {
-    if (this.lastGps && Date.now() - this.lastGps.timestamp < 20000) {
+    if (this.lastGps && Date.now() - this.lastGps.timestamp < 15000) {
       return this.lastGps.position;
     }
     if (!('geolocation' in navigator)) {
@@ -96,19 +143,18 @@ export class WearablesSensors {
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-          this.lastGps = {
-            position: loc,
-            accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
-            headingDeg: Number.isFinite(pos.coords.heading) ? pos.coords.heading : null,
-            speedMps: Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
-            timestamp: pos.timestamp || Date.now(),
-          };
-          this.setGpsStatus('active');
-          resolve(loc);
+          this.handleGpsPosition(pos);
+          resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
         },
-        () => resolve(null),
-        { timeout: 8000 },
+        (err) => {
+          this.handleGpsError(err);
+          resolve(this.lastGps?.position ?? null);
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 0,
+          timeout: 12000,
+        },
       );
     });
   }

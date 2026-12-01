@@ -28,11 +28,13 @@ export class NavigationEngine {
   private lastTickMs = 0;
 
   private currentPosition: LatLng = { lat: 45.46421, lng: 9.19005 };
+  private lastHeadingFixPosition: LatLng | null = null;
   private headingDeg = 0;
   private headingSource: 'compass' | 'gps' | 'sim' = 'sim';
   private compassHeadingOverride: number | null = null;
   private manualHeadingOffsetDeg = 0;
   private accuracyMeters: number | null = null;
+  private lastFixAt: number | null = null;
   private activeStepIndex = 0;
   private stepCumulativeMeters: number[] = [];
   private offRoute = false;
@@ -43,7 +45,7 @@ export class NavigationEngine {
     this.callbacks = callbacks;
   }
 
-  public start(route: NavigationRoute, simulate: boolean): void {
+  public start(route: NavigationRoute, simulate: boolean, initialPosition?: LatLng | null): void {
     this.stop();
     this.route = route;
     this.isSimulating = simulate;
@@ -53,6 +55,7 @@ export class NavigationEngine {
     this.offRoute = false;
     this.arrived = false;
     this.manualHeadingOffsetDeg = 0;
+    this.lastFixAt = simulate ? Date.now() : initialPosition ? Date.now() : null;
 
     // Precompute cumulative distance at the end of each step
     let acc = 0;
@@ -63,7 +66,8 @@ export class NavigationEngine {
 
     const first = route.fullPath[0] ?? { lat: 45.46421, lng: 9.19005 };
     const second = route.fullPath[1] ?? first;
-    this.currentPosition = { ...first };
+    this.currentPosition = !simulate && initialPosition ? { ...initialPosition } : { ...first };
+    this.lastHeadingFixPosition = { ...this.currentPosition };
     this.headingDeg = computeBearing(first, second);
     this.headingSource = simulate ? 'sim' : 'gps';
 
@@ -147,6 +151,7 @@ export class NavigationEngine {
 
     this.currentPosition = position;
     this.accuracyMeters = accuracyMeters;
+    this.lastFixAt = Date.now();
 
     if (this.compassHeadingOverride !== null) {
       this.headingDeg = this.compassHeadingOverride;
@@ -154,10 +159,21 @@ export class NavigationEngine {
     } else if (gpsHeading !== null) {
       this.headingDeg = gpsHeading;
       this.headingSource = 'gps';
+      this.lastHeadingFixPosition = { ...position };
+    } else if (this.lastHeadingFixPosition) {
+      // Derive smooth course-over-ground bearing when walking/driving and hardware heading is null
+      const movedMeters = haversineMeters(this.lastHeadingFixPosition, position);
+      if (movedMeters >= 3.5) {
+        this.headingDeg = computeBearing(this.lastHeadingFixPosition, position);
+        this.headingSource = 'gps';
+        this.lastHeadingFixPosition = { ...position };
+      }
+    } else {
+      this.lastHeadingFixPosition = { ...position };
     }
 
     const snap = snapToPolyline(position, this.route.fullPath);
-    const offRouteThreshold = this.route.travelMode === 'DRIVING' ? 65 : 42;
+    const offRouteThreshold = this.route.travelMode === 'DRIVING' ? 65 : 45;
     this.offRoute = snap.crossTrackMeters > offRouteThreshold;
 
     if (this.offRoute && Date.now() - this.lastRerouteTriggerMs > 15000) {
@@ -297,6 +313,7 @@ export class NavigationEngine {
       headingDeg: this.headingDeg,
       headingSource: this.headingSource,
       accuracyMeters: this.accuracyMeters,
+      lastFixAt: this.lastFixAt,
       activeStepIndex: this.activeStepIndex,
       distanceToNextManeuverMeters: distToNext,
       remainingDistanceMeters: remainingDist,
