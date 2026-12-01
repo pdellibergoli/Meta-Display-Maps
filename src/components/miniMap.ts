@@ -104,15 +104,17 @@ export class HudMiniMapRenderer {
     const rotRad = (this.renderedRotationDeg * Math.PI) / 180;
     const zoom = snapshot.route.travelMode === 'DRIVING' ? 16 : 17;
 
+    const useStreetTiles = mapStyle === 'streets' || mapStyle === 'fast';
+
     // Exact Web Mercator pixel projection when in street-tile mode so route snaps 1:1 to real roads!
     const metersPerPixel =
       (156543.03392 * Math.cos((snapshot.position.lat * Math.PI) / 180)) / Math.pow(2, zoom);
-    const scale = mapStyle === 'streets' ? 1 / metersPerPixel : snapshot.route.travelMode === 'DRIVING' ? 0.68 : 1.38;
+    const scale = useStreetTiles ? 1 / metersPerPixel : snapshot.route.travelMode === 'DRIVING' ? 0.68 : 1.38;
 
     const centerWorld = latLngToWorldPx(snapshot.position.lat, snapshot.position.lng, zoom);
 
     const toCanvas = (lat: number, lng: number): { x: number; y: number } => {
-      if (mapStyle === 'streets') {
+      if (useStreetTiles) {
         const ptWorld = latLngToWorldPx(lat, lng, zoom);
         const dx = ptWorld.x - centerWorld.x;
         const dy = ptWorld.y - centerWorld.y;
@@ -135,7 +137,7 @@ export class HudMiniMapRenderer {
     };
 
     // 1. Background layer: Real Dark Street Map Tiles (Google Maps Night look) OR Radar rings
-    if (mapStyle === 'streets') {
+    if (useStreetTiles) {
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(-rotRad);

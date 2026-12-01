@@ -4,6 +4,8 @@ import {
   haversineMeters,
   interpolateAlongPath,
   normalizeAngle,
+  offsetLatLng,
+  shortestAngleDelta,
   snapToPolyline,
 } from './geo';
 
@@ -13,8 +15,11 @@ export interface NavigationCallbacks {
   onOffRoute?: (position: LatLng) => void;
 }
 
+const TARGET_FRAME_MS = 33; // ~30fps smooth real-time HUD budget for Meta Ray-Ban Display
+
 /**
- * Core navigation engine driving both Live GPS tracking and smooth Demo GPS simulation.
+ * Core navigation engine driving both Live GPS tracking (with 30fps smooth interpolation,
+ * snap-to-road, and dead-reckoning between GPS fixes) and Demo GPS simulation.
  */
 export class NavigationEngine {
   private route: NavigationRoute | null = null;
@@ -26,10 +31,20 @@ export class NavigationEngine {
   private simDistanceTraveled = 0;
   private rafId: number | null = null;
   private lastTickMs = 0;
+  private lastEmitMs = 0;
 
+  // Displayed (smoothly interpolated) state
   private currentPosition: LatLng = { lat: 45.46421, lng: 9.19005 };
-  private lastHeadingFixPosition: LatLng | null = null;
   private headingDeg = 0;
+
+  // Live GPS target + dead-reckoning state
+  private targetPosition: LatLng = { lat: 45.46421, lng: 9.19005 };
+  private targetHeadingDeg = 0;
+  private estimatedSpeedMps = 0;
+  private liveAlongTrackMeters = 0;
+  private liveOnRoute = false;
+  private lastHeadingFixPosition: LatLng | null = null;
+
   private headingSource: 'compass' | 'gps' | 'sim' = 'sim';
   private compassHeadingOverride: number | null = null;
   private manualHeadingOffsetDeg = 0;
@@ -55,9 +70,11 @@ export class NavigationEngine {
     this.offRoute = false;
     this.arrived = false;
     this.manualHeadingOffsetDeg = 0;
+    this.estimatedSpeedMps = 0;
+    this.liveAlongTrackMeters = 0;
+    this.liveOnRoute = true;
     this.lastFixAt = simulate ? Date.now() : initialPosition ? Date.now() : null;
 
-    // Precompute cumulative distance at the end of each step
     let acc = 0;
     this.stepCumulativeMeters = route.steps.map((s) => {
       acc += s.distanceMeters;
@@ -66,12 +83,14 @@ export class NavigationEngine {
 
     const first = route.fullPath[0] ?? { lat: 45.46421, lng: 9.19005 };
     const second = route.fullPath[1] ?? first;
-    this.currentPosition = !simulate && initialPosition ? { ...initialPosition } : { ...first };
-    this.lastHeadingFixPosition = { ...this.currentPosition };
+    const startPt = !simulate && initialPosition ? { ...initialPosition } : { ...first };
+    this.currentPosition = { ...startPt };
+    this.targetPosition = { ...startPt };
+    this.lastHeadingFixPosition = { ...startPt };
     this.headingDeg = computeBearing(first, second);
+    this.targetHeadingDeg = this.headingDeg;
     this.headingSource = simulate ? 'sim' : 'gps';
 
-    // Initial voice cue
     const firstStep = route.steps[0];
     if (firstStep) {
       this.callbacks.onVoiceCue(
@@ -82,10 +101,9 @@ export class NavigationEngine {
 
     this.emitSnapshot();
 
-    if (simulate) {
-      this.lastTickMs = performance.now();
-      this.rafId = requestAnimationFrame(this.simLoop);
-    }
+    this.lastTickMs = performance.now();
+    this.lastEmitMs = this.lastTickMs;
+    this.rafId = requestAnimationFrame(simulate ? this.simLoop : this.liveLoop);
   }
 
   public stop(): void {
@@ -127,9 +145,11 @@ export class NavigationEngine {
     this.simDistanceTraveled = startDist;
     const step = this.route.steps[nextIdx];
     this.currentPosition = { ...step.startLocation };
+    this.targetPosition = { ...step.startLocation };
     this.arrived = step.maneuver === 'ARRIVE';
     if (step.path.length >= 2) {
       this.headingDeg = computeBearing(step.path[0], step.path[1]);
+      this.targetHeadingDeg = this.headingDeg;
     }
     this.callbacks.onVoiceCue(step.instruction, `jump-${nextIdx}-${Date.now()}`);
     this.emitSnapshot();
@@ -139,50 +159,75 @@ export class NavigationEngine {
   public updateCompassHeading(headingDeg: number): void {
     this.compassHeadingOverride = normalizeAngle(headingDeg);
     if (this.route) {
-      this.headingDeg = this.compassHeadingOverride;
+      this.targetHeadingDeg = this.compassHeadingOverride;
       this.headingSource = 'compass';
-      this.emitSnapshot();
     }
   }
 
   /** Feed real GPS position from paired phone via navigator.geolocation. */
-  public updateLiveGps(position: LatLng, accuracyMeters: number | null, gpsHeading: number | null): void {
+  public updateLiveGps(
+    position: LatLng,
+    accuracyMeters: number | null,
+    gpsHeading: number | null,
+    speedMps: number | null = null,
+  ): void {
     if (!this.route || this.isSimulating) return;
 
-    this.currentPosition = position;
+    const now = Date.now();
     this.accuracyMeters = accuracyMeters;
-    this.lastFixAt = Date.now();
+    this.lastFixAt = now;
 
-    if (this.compassHeadingOverride !== null) {
-      this.headingDeg = this.compassHeadingOverride;
-      this.headingSource = 'compass';
-    } else if (gpsHeading !== null) {
-      this.headingDeg = gpsHeading;
-      this.headingSource = 'gps';
-      this.lastHeadingFixPosition = { ...position };
-    } else if (this.lastHeadingFixPosition) {
-      // Derive smooth course-over-ground bearing when walking/driving and hardware heading is null
-      const movedMeters = haversineMeters(this.lastHeadingFixPosition, position);
-      if (movedMeters >= 3.5) {
-        this.headingDeg = computeBearing(this.lastHeadingFixPosition, position);
-        this.headingSource = 'gps';
-        this.lastHeadingFixPosition = { ...position };
-      }
-    } else {
-      this.lastHeadingFixPosition = { ...position };
+    // Smooth speed estimate for predictive dead-reckoning between GPS fixes
+    if (typeof speedMps === 'number' && Number.isFinite(speedMps)) {
+      const clamped = Math.max(0, Math.min(40, speedMps));
+      this.estimatedSpeedMps =
+        this.estimatedSpeedMps === 0 ? clamped : this.estimatedSpeedMps * 0.45 + clamped * 0.55;
     }
 
     const snap = snapToPolyline(position, this.route.fullPath);
     const offRouteThreshold = this.route.travelMode === 'DRIVING' ? 65 : 45;
     this.offRoute = snap.crossTrackMeters > offRouteThreshold;
+    this.liveOnRoute = snap.crossTrackMeters <= 18;
+    this.liveAlongTrackMeters = snap.alongTrackMeters;
 
-    if (this.offRoute && Date.now() - this.lastRerouteTriggerMs > 15000) {
-      this.lastRerouteTriggerMs = Date.now();
+    // Snap visually toward road when close to route (eliminates lateral GPS wobble)
+    if (this.liveOnRoute) {
+      this.targetPosition = {
+        lat: position.lat * 0.35 + snap.snappedPoint.lat * 0.65,
+        lng: position.lng * 0.35 + snap.snappedPoint.lng * 0.65,
+      };
+    } else {
+      this.targetPosition = { ...position };
+    }
+
+    // Update target heading smoothly (compass > hardware GPS heading > course-over-ground > road tangent)
+    if (this.compassHeadingOverride !== null) {
+      this.targetHeadingDeg = this.compassHeadingOverride;
+      this.headingSource = 'compass';
+    } else if (gpsHeading !== null && (this.estimatedSpeedMps >= 0.5 || !this.liveOnRoute)) {
+      this.targetHeadingDeg = gpsHeading;
+      this.headingSource = 'gps';
+      this.lastHeadingFixPosition = { ...position };
+    } else if (this.lastHeadingFixPosition) {
+      const movedMeters = haversineMeters(this.lastHeadingFixPosition, position);
+      if (movedMeters >= 2.8) {
+        this.targetHeadingDeg = computeBearing(this.lastHeadingFixPosition, position);
+        this.headingSource = 'gps';
+        this.lastHeadingFixPosition = { ...position };
+      } else if (this.liveOnRoute) {
+        this.targetHeadingDeg = snap.segmentBearing;
+      }
+    } else {
+      this.lastHeadingFixPosition = { ...position };
+    }
+
+    if (this.offRoute && now - this.lastRerouteTriggerMs > 15000) {
+      this.lastRerouteTriggerMs = now;
       this.callbacks.onVoiceCue('Fuori percorso. Ricalcolo in corso.', `offroute-${this.lastRerouteTriggerMs}`);
       this.callbacks.onOffRoute?.(position);
     }
 
-    // Advance step based on along-track progress or direct proximity to step end
+    // Advance step based on along-track progress or proximity to step end
     const stepThreshold = this.route.travelMode === 'DRIVING' ? 35 : 18;
     while (this.activeStepIndex < this.route.steps.length - 1) {
       const curStep = this.route.steps[this.activeStepIndex];
@@ -198,55 +243,121 @@ export class NavigationEngine {
     const dest = this.route.fullPath[this.route.fullPath.length - 1];
     if (dest && haversineMeters(position, dest) <= stepThreshold) {
       this.arrived = true;
+      this.estimatedSpeedMps = 0;
       this.activeStepIndex = this.route.steps.length - 1;
       this.callbacks.onVoiceCue(`Sei arrivato a ${this.route.title}.`, `arrived-${this.route.id}`);
+    }
+
+    // Jump immediately if very far from previous displayed position (e.g., first real fix)
+    if (haversineMeters(this.currentPosition, this.targetPosition) > 120) {
+      this.currentPosition = { ...this.targetPosition };
+      this.headingDeg = this.targetHeadingDeg;
     }
 
     this.checkTurnVoiceCues();
     this.emitSnapshot();
   }
 
-  private simLoop = (nowMs: number): void => {
-    if (!this.route || !this.isSimulating) return;
+  /**
+   * 30fps live animation loop: smoothly interpolates GPS fixes & compass heading,
+   * and applies gentle dead-reckoning while moving so the map glides in real time.
+   */
+  private liveLoop = (nowMs: number): void => {
+    if (!this.route || this.isSimulating) return;
 
-    const dtSec = Math.min(0.1, Math.max(0, (nowMs - this.lastTickMs) / 1000));
-    this.lastTickMs = nowMs;
+    const elapsedSinceEmit = nowMs - this.lastEmitMs;
+    if (elapsedSinceEmit >= TARGET_FRAME_MS) {
+      const dtSec = Math.min(0.1, Math.max(0.001, (nowMs - this.lastTickMs) / 1000));
+      this.lastTickMs = nowMs;
+      this.lastEmitMs = nowMs;
 
-    if (!this.simPaused && !this.arrived) {
-      const baseMps =
-        this.route.travelMode === 'DRIVING'
-          ? 9.0
-          : this.route.travelMode === 'BICYCLING'
-            ? 5.0
-            : 1.65;
-
-      this.simDistanceTraveled += baseMps * this.simSpeedMultiplier * dtSec;
-      const interp = interpolateAlongPath(this.route.fullPath, this.simDistanceTraveled);
-      this.currentPosition = interp.point;
-      this.headingDeg = normalizeAngle(interp.bearing + this.manualHeadingOffsetDeg);
-      this.headingSource = 'sim';
-      this.accuracyMeters = 4;
-
-      // Update active step index
-      let idx = 0;
-      while (
-        idx < this.route.steps.length - 1 &&
-        this.simDistanceTraveled >= (this.stepCumulativeMeters[idx] ?? 0) - 4
-      ) {
-        idx++;
+      // Predict forward slightly between GPS fixes when clearly in motion (capped at 2.4s)
+      let desiredPos = this.targetPosition;
+      const fixAgeSec = this.lastFixAt ? (Date.now() - this.lastFixAt) / 1000 : 99;
+      if (!this.arrived && this.estimatedSpeedMps >= 0.55 && fixAgeSec > 0 && fixAgeSec <= 2.4) {
+        const extraMeters = this.estimatedSpeedMps * Math.min(fixAgeSec, 2.0);
+        if (this.liveOnRoute) {
+          const pred = interpolateAlongPath(
+            this.route.fullPath,
+            this.liveAlongTrackMeters + extraMeters,
+          );
+          desiredPos = pred.point;
+        } else {
+          desiredPos = offsetLatLng(this.targetPosition, this.targetHeadingDeg, extraMeters);
+        }
       }
-      this.activeStepIndex = idx;
 
-      if (interp.reachedEnd) {
-        this.arrived = true;
-        this.activeStepIndex = this.route.steps.length - 1;
-        this.callbacks.onVoiceCue(`Sei arrivato a ${this.route.title}.`, `arrived-${this.route.id}`);
-      } else {
-        this.checkTurnVoiceCues();
+      // Exponential smoothing toward desired position & heading
+      const posAlpha = 1 - Math.exp(-8.5 * dtSec);
+      const nextLat = this.currentPosition.lat + (desiredPos.lat - this.currentPosition.lat) * posAlpha;
+      const nextLng = this.currentPosition.lng + (desiredPos.lng - this.currentPosition.lng) * posAlpha;
+
+      const rotAlpha = 1 - Math.exp(-10 * dtSec);
+      const headingDelta = shortestAngleDelta(this.headingDeg, this.targetHeadingDeg);
+      const nextHeading = normalizeAngle(this.headingDeg + headingDelta * rotAlpha);
+
+      const posChanged =
+        Math.abs(nextLat - this.currentPosition.lat) > 2e-7 ||
+        Math.abs(nextLng - this.currentPosition.lng) > 2e-7;
+      const rotChanged = Math.abs(headingDelta) > 0.15;
+
+      this.currentPosition = { lat: nextLat, lng: nextLng };
+      this.headingDeg = nextHeading;
+
+      if (posChanged || rotChanged) {
+        this.emitSnapshot();
       }
     }
 
-    this.emitSnapshot();
+    this.rafId = requestAnimationFrame(this.liveLoop);
+  };
+
+  private simLoop = (nowMs: number): void => {
+    if (!this.route || !this.isSimulating) return;
+
+    const elapsedSinceEmit = nowMs - this.lastEmitMs;
+    if (elapsedSinceEmit >= TARGET_FRAME_MS) {
+      const dtSec = Math.min(0.1, Math.max(0, (nowMs - this.lastTickMs) / 1000));
+      this.lastTickMs = nowMs;
+      this.lastEmitMs = nowMs;
+
+      if (!this.simPaused && !this.arrived) {
+        const baseMps =
+          this.route.travelMode === 'DRIVING'
+            ? 9.0
+            : this.route.travelMode === 'BICYCLING'
+              ? 5.0
+              : 1.65;
+
+        this.simDistanceTraveled += baseMps * this.simSpeedMultiplier * dtSec;
+        const interp = interpolateAlongPath(this.route.fullPath, this.simDistanceTraveled);
+        this.currentPosition = interp.point;
+        this.headingDeg = normalizeAngle(interp.bearing + this.manualHeadingOffsetDeg);
+        this.headingSource = 'sim';
+        this.accuracyMeters = 4;
+        this.lastFixAt = Date.now();
+
+        let idx = 0;
+        while (
+          idx < this.route.steps.length - 1 &&
+          this.simDistanceTraveled >= (this.stepCumulativeMeters[idx] ?? 0) - 4
+        ) {
+          idx++;
+        }
+        this.activeStepIndex = idx;
+
+        if (interp.reachedEnd) {
+          this.arrived = true;
+          this.activeStepIndex = this.route.steps.length - 1;
+          this.callbacks.onVoiceCue(`Sei arrivato a ${this.route.title}.`, `arrived-${this.route.id}`);
+        } else {
+          this.checkTurnVoiceCues();
+        }
+      }
+
+      this.emitSnapshot();
+    }
+
     this.rafId = requestAnimationFrame(this.simLoop);
   };
 

@@ -101,18 +101,45 @@ export function interpolateAlongPath(
   };
 }
 
-/** Closest perpendicular distance in meters from a point to a polyline, plus along-track distance. */
+/** Project a point forward by distanceMeters along bearingDeg. */
+export function offsetLatLng(origin: LatLng, bearingDeg: number, distanceMeters: number): LatLng {
+  const rad = toRad(bearingDeg);
+  const north = Math.cos(rad) * distanceMeters;
+  const east = Math.sin(rad) * distanceMeters;
+  const dLat = north / EARTH_RADIUS_M;
+  const dLng = east / (EARTH_RADIUS_M * Math.max(0.01, Math.cos(toRad(origin.lat))));
+  return {
+    lat: origin.lat + toDeg(dLat),
+    lng: origin.lng + toDeg(dLng),
+  };
+}
+
+/** Closest perpendicular distance in meters from a point to a polyline, plus along-track distance and snapped coordinate. */
 export function snapToPolyline(
   point: LatLng,
   path: LatLng[],
-): { crossTrackMeters: number; alongTrackMeters: number; totalMeters: number } {
+): {
+  crossTrackMeters: number;
+  alongTrackMeters: number;
+  totalMeters: number;
+  snappedPoint: LatLng;
+  segmentBearing: number;
+} {
   if (path.length < 2) {
     const d = path.length === 1 ? haversineMeters(point, path[0]) : Infinity;
-    return { crossTrackMeters: d, alongTrackMeters: 0, totalMeters: 0 };
+    return {
+      crossTrackMeters: d,
+      alongTrackMeters: 0,
+      totalMeters: 0,
+      snappedPoint: path[0] ? { ...path[0] } : { ...point },
+      segmentBearing: 0,
+    };
   }
 
   let bestDist = Infinity;
   let bestAlong = 0;
+  let bestPoint: LatLng = { ...path[0] };
+  let bestBearing = computeBearing(path[0], path[1]);
   let acc = 0;
 
   for (let i = 1; i < path.length; i++) {
@@ -139,6 +166,11 @@ export function snapToPolyline(
     if (dist < bestDist) {
       bestDist = dist;
       bestAlong = acc + t * segLen;
+      bestPoint = {
+        lat: a.lat + (b.lat - a.lat) * t,
+        lng: a.lng + (b.lng - a.lng) * t,
+      };
+      bestBearing = computeBearing(a, b);
     }
     acc += segLen;
   }
@@ -147,6 +179,8 @@ export function snapToPolyline(
     crossTrackMeters: bestDist,
     alongTrackMeters: bestAlong,
     totalMeters: acc,
+    snappedPoint: bestPoint,
+    segmentBearing: bestBearing,
   };
 }
 

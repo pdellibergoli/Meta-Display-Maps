@@ -68,7 +68,7 @@ class MetaMapsHudApp {
   private toastTimer: number | null = null;
   private webMcpController: AbortController | null = null;
 
-  // Live HUD DOM references for zero-flicker 30fps updates
+  // Live HUD DOM references + dirty-check cache for zero-flicker 30fps updates
   private navDom: {
     maneuverCard?: HTMLElement;
     maneuverArrow?: HTMLElement;
@@ -81,6 +81,14 @@ class MetaMapsHudApp {
     etaMeta?: HTMLElement;
     orientBtn?: HTMLButtonElement;
     voiceBtn?: HTMLButtonElement;
+    lastManeuver?: string;
+    lastDistanceHtml?: string;
+    lastInstruction?: string;
+    lastThen?: string;
+    lastBadge?: string;
+    lastBadgeWarn?: boolean;
+    lastEtaTime?: string;
+    lastEtaMeta?: string;
   } = {};
 
   constructor(root: HTMLElement) {
@@ -252,7 +260,12 @@ class MetaMapsHudApp {
 
   private startLiveSensors(): void {
     this.sensors.startGps((reading) => {
-      this.navEngine.updateLiveGps(reading.position, reading.accuracyMeters, reading.headingDeg);
+      this.navEngine.updateLiveGps(
+        reading.position,
+        reading.accuracyMeters,
+        reading.headingDeg,
+        reading.speedMps,
+      );
     });
   }
 
@@ -960,7 +973,6 @@ class MetaMapsHudApp {
     const activeStep = snap.route.steps[snap.activeStepIndex];
     const nextStep = snap.route.steps[snap.activeStepIndex + 1];
 
-    // Show the upcoming maneuver icon if close, or current step instruction
     const displayStep = snap.arrived
       ? snap.route.steps[snap.route.steps.length - 1]
       : nextStep && snap.distanceToNextManeuverMeters < 180
@@ -975,17 +987,23 @@ class MetaMapsHudApp {
       this.navDom.maneuverCard.classList.toggle('is-arrived', snap.arrived);
     }
 
-    if (this.navDom.maneuverArrow && displayStep) {
+    if (this.navDom.maneuverArrow && displayStep && displayStep.maneuver !== this.navDom.lastManeuver) {
+      this.navDom.lastManeuver = displayStep.maneuver;
       this.navDom.maneuverArrow.innerHTML = getManeuverSvg(displayStep.maneuver, 58);
     }
 
     if (this.navDom.maneuverDistance) {
-      this.navDom.maneuverDistance.innerHTML = snap.arrived
+      const distHtml = snap.arrived
         ? 'ARRIVO'
         : `${dist.value}<span class="maneuver-unit">${dist.unit}</span>`;
+      if (distHtml !== this.navDom.lastDistanceHtml) {
+        this.navDom.lastDistanceHtml = distHtml;
+        this.navDom.maneuverDistance.innerHTML = distHtml;
+      }
     }
 
-    if (this.navDom.maneuverInstruction && displayStep) {
+    if (this.navDom.maneuverInstruction && displayStep && displayStep.instruction !== this.navDom.lastInstruction) {
+      this.navDom.lastInstruction = displayStep.instruction;
       this.navDom.maneuverInstruction.textContent = displayStep.instruction;
     }
 
@@ -995,47 +1013,59 @@ class MetaMapsHudApp {
           ? snap.route.steps[snap.activeStepIndex + 2]
           : nextStep;
 
-      if (lookahead && !snap.arrived) {
-        this.navDom.thenStrip.style.display = 'flex';
-        this.navDom.thenText.textContent = lookahead.instruction;
-      } else {
-        this.navDom.thenStrip.style.display = 'none';
+      const thenVal = lookahead && !snap.arrived ? lookahead.instruction : '';
+      if (thenVal !== this.navDom.lastThen) {
+        this.navDom.lastThen = thenVal;
+        if (thenVal) {
+          this.navDom.thenStrip.style.display = 'flex';
+          this.navDom.thenText.textContent = thenVal;
+        } else {
+          this.navDom.thenStrip.style.display = 'none';
+        }
       }
     }
 
     if (this.navDom.offRouteBadge) {
+      let badgeText = '';
+      let badgeWarn = false;
       if (snap.offRoute) {
-        this.navDom.offRouteBadge.textContent = 'FUORI PERCORSO · RICALCOLO';
-        this.navDom.offRouteBadge.classList.add('minimap-overlay-badge--warn');
+        badgeText = 'FUORI PERCORSO · RICALCOLO';
+        badgeWarn = true;
       } else if (snap.arrived) {
-        this.navDom.offRouteBadge.textContent = 'DESTINAZIONE RAGGIUNTA';
-        this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
+        badgeText = 'DESTINAZIONE RAGGIUNTA';
       } else if (!snap.isSimulating && this.sensors.gpsStatus === 'denied') {
-        this.navDom.offRouteBadge.textContent = 'GPS NEGATO · ABILITA POSIZIONE';
-        this.navDom.offRouteBadge.classList.add('minimap-overlay-badge--warn');
+        badgeText = 'GPS NEGATO · ABILITA POSIZIONE';
+        badgeWarn = true;
       } else if (!snap.isSimulating && (!snap.lastFixAt || Date.now() - snap.lastFixAt > 12000)) {
-        this.navDom.offRouteBadge.textContent = 'ATTESA SEGNALE GPS…';
-        this.navDom.offRouteBadge.classList.add('minimap-overlay-badge--warn');
+        badgeText = 'ATTESA SEGNALE GPS…';
+        badgeWarn = true;
       } else if (!snap.isSimulating) {
         const acc = snap.accuracyMeters ? ` ±${Math.round(snap.accuracyMeters)}m` : '';
-        this.navDom.offRouteBadge.textContent = `GPS LIVE${acc}`;
-        this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
+        badgeText = `GPS LIVE${acc}`;
       } else {
-        this.navDom.offRouteBadge.textContent = `DEMO · ${snap.simSpeedMultiplier}×`;
-        this.navDom.offRouteBadge.classList.remove('minimap-overlay-badge--warn');
+        badgeText = `DEMO · ${snap.simSpeedMultiplier}×`;
+      }
+
+      if (badgeText !== this.navDom.lastBadge || badgeWarn !== this.navDom.lastBadgeWarn) {
+        this.navDom.lastBadge = badgeText;
+        this.navDom.lastBadgeWarn = badgeWarn;
+        this.navDom.offRouteBadge.textContent = badgeText;
+        this.navDom.offRouteBadge.classList.toggle('minimap-overlay-badge--warn', badgeWarn);
       }
     }
 
     if (this.navDom.etaTime && this.navDom.etaMeta) {
-      if (snap.arrived) {
-        this.navDom.etaTime.textContent = 'Arrivato';
-        this.navDom.etaMeta.textContent = '0 m';
-      } else {
-        const remDist = formatDistance(snap.remainingDistanceMeters).full;
-        const remMin = formatDuration(snap.remainingDurationSeconds);
-        const eta = formatEta(snap.remainingDurationSeconds);
-        this.navDom.etaTime.textContent = remMin;
-        this.navDom.etaMeta.textContent = `${remDist} · Arrivo ${eta}`;
+      const nextTime = snap.arrived ? 'Arrivato' : formatDuration(snap.remainingDurationSeconds);
+      const nextMeta = snap.arrived
+        ? '0 m'
+        : `${formatDistance(snap.remainingDistanceMeters).full} · Arrivo ${formatEta(snap.remainingDurationSeconds)}`;
+      if (nextTime !== this.navDom.lastEtaTime) {
+        this.navDom.lastEtaTime = nextTime;
+        this.navDom.etaTime.textContent = nextTime;
+      }
+      if (nextMeta !== this.navDom.lastEtaMeta) {
+        this.navDom.lastEtaMeta = nextMeta;
+        this.navDom.etaMeta.textContent = nextMeta;
       }
     }
 
@@ -1176,11 +1206,23 @@ class MetaMapsHudApp {
               <div>
                 <div class="settings-label">Stile Mappa HUD</div>
                 <p class="settings-help">
-                  ${this.settings.mapStyle === 'streets' ? 'Google Maps / Strade reali con percorso blu navigazione' : 'Radar minimalista ad alta trasparenza'}
+                  ${
+                    this.settings.mapStyle === 'streets'
+                      ? 'Google Maps live (30fps fluido con interpolazione GPS)'
+                      : this.settings.mapStyle === 'fast'
+                        ? 'Canvas 30fps ultra-rapida con strade reali (massima fluidità sugli occhiali)'
+                        : 'Radar minimalista ad alta trasparenza'
+                  }
                 </p>
               </div>
               <button type="button" class="hud-btn hud-btn--active" id="btn-toggle-map-style">
-                ${this.settings.mapStyle === 'streets' ? 'Google Maps' : 'Radar'}
+                ${
+                  this.settings.mapStyle === 'streets'
+                    ? 'Google Maps'
+                    : this.settings.mapStyle === 'fast'
+                      ? 'Canvas 30fps'
+                      : 'Radar'
+                }
               </button>
             </div>
           </div>
@@ -1280,7 +1322,12 @@ class MetaMapsHudApp {
     });
 
     document.getElementById('btn-toggle-map-style')?.addEventListener('click', () => {
-      this.settings.mapStyle = this.settings.mapStyle === 'streets' ? 'radar' : 'streets';
+      this.settings.mapStyle =
+        this.settings.mapStyle === 'streets'
+          ? 'fast'
+          : this.settings.mapStyle === 'fast'
+            ? 'radar'
+            : 'streets';
       saveSettings(this.settings);
       this.renderSettingsScreen();
     });

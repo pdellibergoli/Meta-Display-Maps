@@ -60,7 +60,7 @@ export type AppScreen = 'home' | 'nav' | 'steps' | 'settings';
 
 export type MapOrientation = 'heading-up' | 'north-up';
 
-export type MapStyle = 'streets' | 'radar';
+export type MapStyle = 'streets' | 'fast' | 'radar';
 
 export interface AppSettings {
   googleApiKey: string;

@@ -46,18 +46,37 @@ export class WearablesSensors {
   }
 
   private handleGpsPosition = (pos: GeolocationPosition): void => {
+    const now = Date.now();
+    const nextPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+    let speedMps: number | null =
+      typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0
+        ? pos.coords.speed
+        : null;
+
+    // Derive instantaneous speed when mobile/glasses bridge reports null speed
+    if (speedMps === null && this.lastGps) {
+      const dtSec = (now - this.lastGps.timestamp) / 1000;
+      if (dtSec >= 0.4 && dtSec <= 12) {
+        const dLat = (nextPos.lat - this.lastGps.position.lat) * 111320;
+        const dLng =
+          (nextPos.lng - this.lastGps.position.lng) *
+          111320 *
+          Math.cos((nextPos.lat * Math.PI) / 180);
+        const distM = Math.hypot(dLat, dLng);
+        // Ignore pure sub-meter indoor jitter
+        speedMps = distM >= 1.2 ? Math.min(45, distM / dtSec) : 0;
+      }
+    }
+
     const reading: GpsReading = {
-      position: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+      position: nextPos,
       accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
       headingDeg:
         typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
           ? normalizeAngle(pos.coords.heading)
           : null,
-      speedMps:
-        typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed)
-          ? pos.coords.speed
-          : null,
-      timestamp: Date.now(),
+      speedMps,
+      timestamp: now,
     };
     this.lastGps = reading;
     this.setGpsStatus('active');
@@ -91,15 +110,15 @@ export class WearablesSensors {
       );
     }
 
-    // Heartbeat fallback: on Meta Ray-Ban Display / Android WebViews, watchPosition can
-    // pause or throttle over Bluetooth. If > 4s elapsed without a fix, trigger a fresh poll.
+    // Fast 1.2s heartbeat fallback: ensures near real-time fixes even when watchPosition
+    // throttles on Meta Ray-Ban Display Bluetooth bridge or Android WebView.
     if (this.geoWatchdogId === null) {
       this.geoWatchdogId = window.setInterval(() => {
         if (document.visibilityState === 'hidden' || this.gpsStatus === 'denied' || this.geoPollInFlight) {
           return;
         }
         const ageMs = this.lastGps ? Date.now() - this.lastGps.timestamp : Infinity;
-        if (ageMs >= 4000) {
+        if (ageMs >= 1500) {
           this.geoPollInFlight = true;
           navigator.geolocation.getCurrentPosition(
             (pos) => {
@@ -113,11 +132,11 @@ export class WearablesSensors {
             {
               enableHighAccuracy: true,
               maximumAge: 0,
-              timeout: 10000,
+              timeout: 5000,
             },
           );
         }
-      }, 3000);
+      }, 1200);
     }
   }
 

@@ -101,6 +101,13 @@ export class GoogleMapHudRenderer {
   private rotInit = false;
   private lastCenterLat = 0;
   private lastCenterLng = 0;
+  private lastTurnStepId = -1;
+  private lastTurnImminent: boolean | null = null;
+  private lastOffRoute: boolean | null = null;
+  private lastAccuracyRadius = -1;
+  private lastOrientationLabel = '';
+  private lastRotApplied = NaN;
+  private lastPuckApplied = NaN;
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -137,7 +144,6 @@ export class GoogleMapHudRenderer {
     if (!maps?.Map) return false;
 
     if (!this.map) {
-      // Ensure container is visible before creating Google Map so viewport isn't measured as 0x0
       if (this.container.style.display === 'none') {
         this.container.style.display = 'block';
       }
@@ -156,7 +162,6 @@ export class GoogleMapHudRenderer {
       this.lastCenterLat = initialPos.lat;
       this.lastCenterLng = initialPos.lng;
 
-      // Subtle GPS accuracy halo anchored to real coordinates
       this.accuracyCircle = new maps.Circle({
         map: this.map,
         center: initialPos,
@@ -169,7 +174,6 @@ export class GoogleMapHudRenderer {
         zIndex: 9,
       });
 
-      // Trigger resize after first layout frame to guarantee exact center alignment
       requestAnimationFrame(() => {
         if (this.map && maps.event?.trigger) {
           maps.event.trigger(this.map, 'resize');
@@ -180,6 +184,9 @@ export class GoogleMapHudRenderer {
 
     if (this.routeId !== route.id) {
       this.routeId = route.id;
+      this.lastTurnStepId = -1;
+      this.lastTurnImminent = null;
+      this.lastOffRoute = null;
       this.drawRouteOverlays(route);
     }
 
@@ -197,7 +204,6 @@ export class GoogleMapHudRenderer {
 
     const path = route.fullPath.map((pt) => ({ lat: pt.lat, lng: pt.lng }));
 
-    // Dark blue outer casing (classic Google Maps navigation ribbon)
     this.routeCasing = new maps.Polyline({
       path,
       map: this.map,
@@ -207,7 +213,6 @@ export class GoogleMapHudRenderer {
       zIndex: 10,
     });
 
-    // Vivid Google Maps Navigation Blue core
     this.routeCore = new maps.Polyline({
       path,
       map: this.map,
@@ -217,7 +222,6 @@ export class GoogleMapHudRenderer {
       zIndex: 11,
     });
 
-    // Next turn indicator circle
     this.turnCircle = new maps.Circle({
       map: this.map,
       center: path[0],
@@ -229,7 +233,6 @@ export class GoogleMapHudRenderer {
       zIndex: 12,
     });
 
-    // Destination pin
     const dest = path[path.length - 1];
     if (dest && maps.Marker && maps.SymbolPath) {
       this.destMarker = new maps.Marker({
@@ -258,51 +261,72 @@ export class GoogleMapHudRenderer {
       this.rotInit = true;
     } else {
       const delta = shortestAngleDelta(this.renderedRot, targetRot);
-      this.renderedRot = normalizeAngle(this.renderedRot + delta * 0.28);
+      this.renderedRot = normalizeAngle(this.renderedRot + delta * 0.35);
     }
 
-    // Rotate the oversized map container so heading points straight up
-    this.rotatorEl.style.transform = `translate(-50%, -50%) rotate(${-this.renderedRot.toFixed(1)}deg)`;
+    // GPU-composited rotation updates (skip if unchanged < 0.1deg)
+    const roundedRot = Math.round(this.renderedRot * 10) / 10;
+    if (roundedRot !== this.lastRotApplied) {
+      this.lastRotApplied = roundedRot;
+      this.rotatorEl.style.transform = `translate(-50%, -50%) rotate(${-roundedRot}deg)`;
+      this.compassNeedleEl.style.transform = `rotate(${-roundedRot}deg)`;
+    }
 
-    // Update wearer puck rotation (fixed up in heading-up; rotates in north-up)
-    const puckRot = orientation === 'heading-up' ? 0 : snapshot.headingDeg - this.renderedRot;
-    this.chevronEl.style.transform = `translate(-50%, -50%) rotate(${puckRot.toFixed(1)}deg)`;
+    const puckRot = Math.round((orientation === 'heading-up' ? 0 : snapshot.headingDeg - this.renderedRot) * 10) / 10;
+    if (puckRot !== this.lastPuckApplied) {
+      this.lastPuckApplied = puckRot;
+      this.chevronEl.style.transform = `translate(-50%, -50%) rotate(${puckRot}deg)`;
+    }
 
-    // Update North compass needle
-    this.compassNeedleEl.style.transform = `rotate(${-this.renderedRot.toFixed(1)}deg)`;
-    this.compassLabelEl.textContent = orientation === 'heading-up' ? 'BUSSOLA' : 'NORD';
+    const orientLabel = orientation === 'heading-up' ? 'BUSSOLA' : 'NORD';
+    if (orientLabel !== this.lastOrientationLabel) {
+      this.lastOrientationLabel = orientLabel;
+      this.compassLabelEl.textContent = orientLabel;
+    }
 
-    // Pan Google Map smoothly on every real position update
+    // Smooth real-time map pan (every ~20cm of interpolated movement)
     const dLat = Math.abs(snapshot.position.lat - this.lastCenterLat);
     const dLng = Math.abs(snapshot.position.lng - this.lastCenterLng);
-    if (dLat > 1e-6 || dLng > 1e-6) {
+    if (dLat > 2e-6 || dLng > 2e-6) {
       this.lastCenterLat = snapshot.position.lat;
       this.lastCenterLng = snapshot.position.lng;
       this.map.setCenter(snapshot.position);
+      if (this.accuracyCircle) {
+        this.accuracyCircle.setCenter(snapshot.position);
+      }
     }
 
-    // Update live accuracy halo centered on actual GPS coordinates
+    // Dirty-checked accuracy halo radius
     if (this.accuracyCircle) {
-      this.accuracyCircle.setCenter(snapshot.position);
       const radius = snapshot.accuracyMeters
-        ? Math.max(6, Math.min(40, snapshot.accuracyMeters))
+        ? Math.round(Math.max(6, Math.min(40, snapshot.accuracyMeters)))
         : 10;
-      this.accuracyCircle.setRadius(radius);
+      if (radius !== this.lastAccuracyRadius) {
+        this.lastAccuracyRadius = radius;
+        this.accuracyCircle.setRadius(radius);
+      }
     }
 
-    // Update next turn highlight circle
+    // Dirty-checked turn circle (only updates when active step or imminent state changes)
     const curStep = snapshot.route.steps[snapshot.activeStepIndex];
     if (this.turnCircle && curStep && !snapshot.arrived) {
       const imminent = snapshot.distanceToNextManeuverMeters <= 45;
-      this.turnCircle.setCenter(curStep.endLocation);
-      this.turnCircle.setOptions({
-        fillColor: imminent ? '#FFB020' : '#FFFFFF',
-        strokeColor: imminent ? '#FFFFFF' : '#4285F4',
-      });
+      if (curStep.id !== this.lastTurnStepId) {
+        this.lastTurnStepId = curStep.id;
+        this.turnCircle.setCenter(curStep.endLocation);
+      }
+      if (imminent !== this.lastTurnImminent) {
+        this.lastTurnImminent = imminent;
+        this.turnCircle.setOptions({
+          fillColor: imminent ? '#FFB020' : '#FFFFFF',
+          strokeColor: imminent ? '#FFFFFF' : '#4285F4',
+        });
+      }
     }
 
-    // Update route color if off-route
-    if (this.routeCore) {
+    // Dirty-checked off-route color
+    if (this.routeCore && snapshot.offRoute !== this.lastOffRoute) {
+      this.lastOffRoute = snapshot.offRoute;
       this.routeCore.setOptions({
         strokeColor: snapshot.offRoute ? '#FFB020' : '#4285F4',
       });
