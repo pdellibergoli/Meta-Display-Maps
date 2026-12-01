@@ -79,6 +79,7 @@ export interface NavigationSnapshot {
   position: LatLng;
   headingDeg: number;
   headingSource: 'compass' | 'gps' | 'sim';
+  speedMps: number;
   accuracyMeters: number | null;
   lastFixAt: number | null;
   activeStepIndex: number;

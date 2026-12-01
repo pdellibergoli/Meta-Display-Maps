@@ -41,6 +41,7 @@ export class NavigationEngine {
   private targetPosition: LatLng = { lat: 45.46421, lng: 9.19005 };
   private targetHeadingDeg = 0;
   private estimatedSpeedMps = 0;
+  private displayedSpeedMps = 0;
   private liveAlongTrackMeters = 0;
   private liveOnRoute = false;
   private lastHeadingFixPosition: LatLng | null = null;
@@ -71,6 +72,7 @@ export class NavigationEngine {
     this.arrived = false;
     this.manualHeadingOffsetDeg = 0;
     this.estimatedSpeedMps = 0;
+    this.displayedSpeedMps = 0;
     this.liveAlongTrackMeters = 0;
     this.liveOnRoute = true;
     this.lastFixAt = simulate ? Date.now() : initialPosition ? Date.now() : null;
@@ -177,11 +179,11 @@ export class NavigationEngine {
     this.accuracyMeters = accuracyMeters;
     this.lastFixAt = now;
 
-    // Smooth speed estimate for predictive dead-reckoning between GPS fixes
+    // Smooth speed estimate for predictive dead-reckoning & dynamic zoom
     if (typeof speedMps === 'number' && Number.isFinite(speedMps)) {
-      const clamped = Math.max(0, Math.min(40, speedMps));
+      const clamped = Math.max(0, Math.min(45, speedMps));
       this.estimatedSpeedMps =
-        this.estimatedSpeedMps === 0 ? clamped : this.estimatedSpeedMps * 0.45 + clamped * 0.55;
+        this.estimatedSpeedMps === 0 ? clamped : this.estimatedSpeedMps * 0.4 + clamped * 0.6;
     }
 
     const snap = snapToPolyline(position, this.route.fullPath);
@@ -190,7 +192,6 @@ export class NavigationEngine {
     this.liveOnRoute = snap.crossTrackMeters <= 18;
     this.liveAlongTrackMeters = snap.alongTrackMeters;
 
-    // Snap visually toward road when close to route (eliminates lateral GPS wobble)
     if (this.liveOnRoute) {
       this.targetPosition = {
         lat: position.lat * 0.35 + snap.snappedPoint.lat * 0.65,
@@ -200,7 +201,6 @@ export class NavigationEngine {
       this.targetPosition = { ...position };
     }
 
-    // Update target heading smoothly (compass > hardware GPS heading > course-over-ground > road tangent)
     if (this.compassHeadingOverride !== null) {
       this.targetHeadingDeg = this.compassHeadingOverride;
       this.headingSource = 'compass';
@@ -227,7 +227,6 @@ export class NavigationEngine {
       this.callbacks.onOffRoute?.(position);
     }
 
-    // Advance step based on along-track progress or proximity to step end
     const stepThreshold = this.route.travelMode === 'DRIVING' ? 35 : 18;
     while (this.activeStepIndex < this.route.steps.length - 1) {
       const curStep = this.route.steps[this.activeStepIndex];
@@ -248,7 +247,6 @@ export class NavigationEngine {
       this.callbacks.onVoiceCue(`Sei arrivato a ${this.route.title}.`, `arrived-${this.route.id}`);
     }
 
-    // Jump immediately if very far from previous displayed position (e.g., first real fix)
     if (haversineMeters(this.currentPosition, this.targetPosition) > 120) {
       this.currentPosition = { ...this.targetPosition };
       this.headingDeg = this.targetHeadingDeg;
@@ -259,8 +257,8 @@ export class NavigationEngine {
   }
 
   /**
-   * 30fps live animation loop: smoothly interpolates GPS fixes & compass heading,
-   * and applies gentle dead-reckoning while moving so the map glides in real time.
+   * 30fps live animation loop: smoothly interpolates GPS fixes, compass heading,
+   * and speed (for smooth speed-based dynamic zoom) + dead-reckoning while moving.
    */
   private liveLoop = (nowMs: number): void => {
     if (!this.route || this.isSimulating) return;
@@ -271,9 +269,16 @@ export class NavigationEngine {
       this.lastTickMs = nowMs;
       this.lastEmitMs = nowMs;
 
+      const fixAgeSec = this.lastFixAt ? (Date.now() - this.lastFixAt) / 1000 : 99;
+      // Gently decay displayed speed toward 0 if GPS stops reporting motion (> 4.5s stale)
+      const targetSpeed = fixAgeSec > 4.5 || this.arrived ? 0 : this.estimatedSpeedMps;
+      const speedAlpha = 1 - Math.exp(-1.8 * dtSec);
+      const nextSpeed = this.displayedSpeedMps + (targetSpeed - this.displayedSpeedMps) * speedAlpha;
+      const speedChanged = Math.abs(nextSpeed - this.displayedSpeedMps) > 0.04;
+      this.displayedSpeedMps = nextSpeed < 0.05 ? 0 : nextSpeed;
+
       // Predict forward slightly between GPS fixes when clearly in motion (capped at 2.4s)
       let desiredPos = this.targetPosition;
-      const fixAgeSec = this.lastFixAt ? (Date.now() - this.lastFixAt) / 1000 : 99;
       if (!this.arrived && this.estimatedSpeedMps >= 0.55 && fixAgeSec > 0 && fixAgeSec <= 2.4) {
         const extraMeters = this.estimatedSpeedMps * Math.min(fixAgeSec, 2.0);
         if (this.liveOnRoute) {
@@ -287,7 +292,6 @@ export class NavigationEngine {
         }
       }
 
-      // Exponential smoothing toward desired position & heading
       const posAlpha = 1 - Math.exp(-8.5 * dtSec);
       const nextLat = this.currentPosition.lat + (desiredPos.lat - this.currentPosition.lat) * posAlpha;
       const nextLng = this.currentPosition.lng + (desiredPos.lng - this.currentPosition.lng) * posAlpha;
@@ -304,7 +308,7 @@ export class NavigationEngine {
       this.currentPosition = { lat: nextLat, lng: nextLng };
       this.headingDeg = nextHeading;
 
-      if (posChanged || rotChanged) {
+      if (posChanged || rotChanged || speedChanged) {
         this.emitSnapshot();
       }
     }
@@ -321,15 +325,19 @@ export class NavigationEngine {
       this.lastTickMs = nowMs;
       this.lastEmitMs = nowMs;
 
-      if (!this.simPaused && !this.arrived) {
-        const baseMps =
-          this.route.travelMode === 'DRIVING'
-            ? 9.0
-            : this.route.travelMode === 'BICYCLING'
-              ? 5.0
-              : 1.65;
+      const baseMps =
+        this.route.travelMode === 'DRIVING'
+          ? 9.0
+          : this.route.travelMode === 'BICYCLING'
+            ? 5.0
+            : 1.65;
 
-        this.simDistanceTraveled += baseMps * this.simSpeedMultiplier * dtSec;
+      const targetSimSpeed = !this.simPaused && !this.arrived ? baseMps * this.simSpeedMultiplier : 0;
+      const speedAlpha = 1 - Math.exp(-2.2 * dtSec);
+      this.displayedSpeedMps += (targetSimSpeed - this.displayedSpeedMps) * speedAlpha;
+
+      if (!this.simPaused && !this.arrived) {
+        this.simDistanceTraveled += targetSimSpeed * dtSec;
         const interp = interpolateAlongPath(this.route.fullPath, this.simDistanceTraveled);
         this.currentPosition = interp.point;
         this.headingDeg = normalizeAngle(interp.bearing + this.manualHeadingOffsetDeg);
@@ -423,6 +431,7 @@ export class NavigationEngine {
       position: this.currentPosition,
       headingDeg: this.headingDeg,
       headingSource: this.headingSource,
+      speedMps: this.displayedSpeedMps,
       accuracyMeters: this.accuracyMeters,
       lastFixAt: this.lastFixAt,
       activeStepIndex: this.activeStepIndex,

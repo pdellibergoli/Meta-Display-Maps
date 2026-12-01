@@ -1,5 +1,10 @@
 import type { MapOrientation, MapStyle, NavigationSnapshot } from '../types';
-import { normalizeAngle, projectToLocalMeters, shortestAngleDelta } from '../services/geo';
+import {
+  computeDynamicZoom,
+  normalizeAngle,
+  projectToLocalMeters,
+  shortestAngleDelta,
+} from '../services/geo';
 
 interface TileEntry {
   img: HTMLImageElement;
@@ -39,7 +44,7 @@ function getDarkStreetTile(z: number, x: number, y: number): TileEntry {
   img.src = `https://${sub}.basemaps.cartocdn.com/dark_all/${z}/${wx}/${y}@2x.png`;
 
   // Keep memory footprint tiny on smart glasses
-  if (tileCache.size > 72) {
+  if (tileCache.size > 96) {
     const firstKey = tileCache.keys().next().value;
     if (firstKey) tileCache.delete(firstKey);
   }
@@ -48,8 +53,8 @@ function getDarkStreetTile(z: number, x: number, y: number): TileEntry {
 }
 
 /**
- * Dual-style HUD Canvas Mini-Map Renderer:
- * - 'streets': Google Maps Night Navigation look with dark street map tiles + Google Blue (#4285F4) route
+ * Dual-style HUD Canvas Mini-Map Renderer with continuous speed-based optical zoom:
+ * - 'streets' / 'fast': Google Maps Night Navigation dark street tiles + Google Blue (#4285F4) route
  * - 'radar': Ultra-minimal transparent additive waveguide radar
  */
 export class HudMiniMapRenderer {
@@ -57,6 +62,8 @@ export class HudMiniMapRenderer {
   private ctx: CanvasRenderingContext2D;
   private renderedRotationDeg = 0;
   private initializedRotation = false;
+  private renderedZoom = 17.5;
+  private initializedZoom = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -98,24 +105,37 @@ export class HudMiniMapRenderer {
       this.initializedRotation = true;
     } else {
       const delta = shortestAngleDelta(this.renderedRotationDeg, targetRot);
-      this.renderedRotationDeg = normalizeAngle(this.renderedRotationDeg + delta * 0.18);
+      this.renderedRotationDeg = normalizeAngle(this.renderedRotationDeg + delta * 0.25);
+    }
+
+    // Smooth continuous speed-based zoom (faster = zoom out, slower = zoom in)
+    const targetZoom = computeDynamicZoom(
+      snapshot.speedMps,
+      snapshot.distanceToNextManeuverMeters,
+      snapshot.arrived,
+    );
+    if (!this.initializedZoom) {
+      this.renderedZoom = targetZoom;
+      this.initializedZoom = true;
+    } else {
+      this.renderedZoom += (targetZoom - this.renderedZoom) * 0.07;
     }
 
     const rotRad = (this.renderedRotationDeg * Math.PI) / 180;
-    const zoom = snapshot.route.travelMode === 'DRIVING' ? 16 : 17;
-
     const useStreetTiles = mapStyle === 'streets' || mapStyle === 'fast';
 
-    // Exact Web Mercator pixel projection when in street-tile mode so route snaps 1:1 to real roads!
+    // Exact continuous Web Mercator projection using fractional renderedZoom!
+    const tileZ = Math.max(13, Math.min(18, Math.round(this.renderedZoom)));
+    const tileScale = Math.pow(2, this.renderedZoom - tileZ);
     const metersPerPixel =
-      (156543.03392 * Math.cos((snapshot.position.lat * Math.PI) / 180)) / Math.pow(2, zoom);
-    const scale = useStreetTiles ? 1 / metersPerPixel : snapshot.route.travelMode === 'DRIVING' ? 0.68 : 1.38;
+      (156543.03392 * Math.cos((snapshot.position.lat * Math.PI) / 180)) / Math.pow(2, this.renderedZoom);
+    const scale = 1 / metersPerPixel;
 
-    const centerWorld = latLngToWorldPx(snapshot.position.lat, snapshot.position.lng, zoom);
+    const centerWorld = latLngToWorldPx(snapshot.position.lat, snapshot.position.lng, this.renderedZoom);
 
     const toCanvas = (lat: number, lng: number): { x: number; y: number } => {
       if (useStreetTiles) {
-        const ptWorld = latLngToWorldPx(lat, lng, zoom);
+        const ptWorld = latLngToWorldPx(lat, lng, this.renderedZoom);
         const dx = ptWorld.x - centerWorld.x;
         const dy = ptWorld.y - centerWorld.y;
         const cos = Math.cos(-rotRad);
@@ -136,33 +156,33 @@ export class HudMiniMapRenderer {
       };
     };
 
-    // 1. Background layer: Real Dark Street Map Tiles (Google Maps Night look) OR Radar rings
+    // 1. Background layer: Continuous fractional-zoom dark street tiles OR adaptive Radar rings
     if (useStreetTiles) {
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(-rotRad);
 
-      const centerTileX = Math.floor(centerWorld.x / TILE_SIZE);
-      const centerTileY = Math.floor(centerWorld.y / TILE_SIZE);
+      const tileCenterWorld = latLngToWorldPx(snapshot.position.lat, snapshot.position.lng, tileZ);
+      const centerTileX = Math.floor(tileCenterWorld.x / TILE_SIZE);
+      const centerTileY = Math.floor(tileCenterWorld.y / TILE_SIZE);
       const tileRadius = 2;
+      const drawTileSize = TILE_SIZE * tileScale;
 
-      // Boost street legibility while crushing near-black background to true #000 for waveguide transparency
       ctx.filter = 'contrast(1.22) brightness(1.18)';
 
       for (let tx = centerTileX - tileRadius; tx <= centerTileX + tileRadius; tx++) {
         for (let ty = centerTileY - tileRadius; ty <= centerTileY + tileRadius; ty++) {
-          const entry = getDarkStreetTile(zoom, tx, ty);
-          const drawX = tx * TILE_SIZE - centerWorld.x;
-          const drawY = ty * TILE_SIZE - centerWorld.y;
+          const entry = getDarkStreetTile(tileZ, tx, ty);
+          const drawX = (tx * TILE_SIZE - tileCenterWorld.x) * tileScale;
+          const drawY = (ty * TILE_SIZE - tileCenterWorld.y) * tileScale;
           if (entry.loaded && !entry.failed) {
-            ctx.drawImage(entry.img, drawX, drawY, TILE_SIZE, TILE_SIZE);
+            ctx.drawImage(entry.img, drawX, drawY, drawTileSize + 0.5, drawTileSize + 0.5);
           }
         }
       }
       ctx.filter = 'none';
       ctx.restore();
 
-      // Soft dark vignette at edges for seamless additive blending into HUD
       const vig = ctx.createRadialGradient(cx, cy, cssHeight * 0.25, cx, cy, cssWidth * 0.62);
       vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
       vig.addColorStop(1, 'rgba(0, 0, 0, 0.58)');
@@ -170,9 +190,11 @@ export class HudMiniMapRenderer {
       ctx.fillRect(0, 0, cssWidth, cssHeight);
     } else {
       ctx.save();
-      const ringMeters = snapshot.route.travelMode === 'DRIVING' ? [100, 220] : [50, 110];
+      const kmh = snapshot.speedMps * 3.6;
+      const ringMeters = kmh > 65 ? [250, 500] : kmh > 22 ? [100, 220] : [50, 110];
       ringMeters.forEach((m, idx) => {
         const r = m * scale;
+        if (r < 24 || r > cssWidth) return;
         ctx.beginPath();
         ctx.arc(cx, cy, r, Math.PI * 1.08, Math.PI * 1.92);
         ctx.strokeStyle = idx === 0 ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.08)';

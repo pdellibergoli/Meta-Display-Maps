@@ -223,3 +223,38 @@ export function stripHtml(html: string): string {
   div.innerHTML = html;
   return (div.textContent || div.innerText || '').replace(/\s+/g, ' ').trim();
 }
+
+/**
+ * Compute target fractional map zoom level based on real-time speed:
+ * - Faster speed -> zoom out for longer look-ahead
+ * - Slower speed / stopped / approaching turn -> zoom in for intersection clarity
+ */
+export function computeDynamicZoom(
+  speedMps: number,
+  distanceToNextManeuverMeters: number,
+  arrived: boolean,
+): number {
+  const kmh = Math.max(0, speedMps * 3.6);
+
+  let zoom: number;
+  if (kmh <= 6) {
+    zoom = 18.6;
+  } else if (kmh <= 20) {
+    zoom = 18.6 - ((kmh - 6) / 14) * 1.0; // 18.6 -> 17.6
+  } else if (kmh <= 50) {
+    zoom = 17.6 - ((kmh - 20) / 30) * 1.1; // 17.6 -> 16.5
+  } else if (kmh <= 90) {
+    zoom = 16.5 - ((kmh - 50) / 40) * 1.2; // 16.5 -> 15.3
+  } else {
+    const capped = Math.min(135, kmh);
+    zoom = 15.3 - ((capped - 90) / 45) * 1.1; // 15.3 -> 14.2
+  }
+
+  // Gentle zoom-in boost when approaching an imminent turn at moderate speed
+  if (!arrived && distanceToNextManeuverMeters > 0 && distanceToNextManeuverMeters < 75 && kmh < 65) {
+    const turnFactor = 1 - distanceToNextManeuverMeters / 75;
+    zoom += turnFactor * 0.45;
+  }
+
+  return Math.max(14.0, Math.min(19.0, zoom));
+}

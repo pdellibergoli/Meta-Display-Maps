@@ -1,5 +1,5 @@
 import type { MapOrientation, NavigationRoute, NavigationSnapshot } from '../types';
-import { normalizeAngle, shortestAngleDelta } from '../services/geo';
+import { computeDynamicZoom, normalizeAngle, shortestAngleDelta } from '../services/geo';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -80,7 +80,7 @@ const GOOGLE_HUD_MAP_STYLES = [
 
 /**
  * Renders a real Google Maps instance styled like Google Maps Night Navigation
- * inside a smoothly rotated HUD container for Meta Ray-Ban Display.
+ * inside a smoothly rotated & speed-zoomed HUD container for Meta Ray-Ban Display.
  */
 export class GoogleMapHudRenderer {
   private container: HTMLElement;
@@ -99,6 +99,9 @@ export class GoogleMapHudRenderer {
   private routeId: string | null = null;
   private renderedRot = 0;
   private rotInit = false;
+  private renderedZoom = 18;
+  private mapIntZoom = 18;
+  private lastZoomStepAt = 0;
   private lastCenterLat = 0;
   private lastCenterLng = 0;
   private lastTurnStepId = -1;
@@ -106,6 +109,7 @@ export class GoogleMapHudRenderer {
   private lastOffRoute: boolean | null = null;
   private lastAccuracyRadius = -1;
   private lastOrientationLabel = '';
+  private lastTransformStr = '';
   private lastRotApplied = NaN;
   private lastPuckApplied = NaN;
 
@@ -148,10 +152,14 @@ export class GoogleMapHudRenderer {
         this.container.style.display = 'block';
       }
 
-      const zoom = route.travelMode === 'DRIVING' ? 17 : 18;
+      const initialZoom = route.travelMode === 'DRIVING' ? 17 : 18;
+      this.mapIntZoom = initialZoom;
+      this.renderedZoom = initialZoom;
+      this.lastZoomStepAt = Date.now();
+
       this.map = new maps.Map(this.mapEl, {
         center: initialPos,
-        zoom,
+        zoom: initialZoom,
         styles: GOOGLE_HUD_MAP_STYLES,
         disableDefaultUI: true,
         clickableIcons: false,
@@ -264,11 +272,40 @@ export class GoogleMapHudRenderer {
       this.renderedRot = normalizeAngle(this.renderedRot + delta * 0.35);
     }
 
-    // GPU-composited rotation updates (skip if unchanged < 0.1deg)
+    // Dynamic speed-based zoom (zoom out when faster, zoom in when slower / near turns)
+    const targetZoom = computeDynamicZoom(
+      snapshot.speedMps,
+      snapshot.distanceToNextManeuverMeters,
+      snapshot.arrived,
+    );
+    this.renderedZoom += (targetZoom - this.renderedZoom) * 0.06;
+
+    // Step integer Google Map zoom level with hysteresis & cooldown to avoid tile flicker
+    const now = Date.now();
+    const desiredIntZoom = Math.max(14, Math.min(19, Math.round(this.renderedZoom)));
+    if (
+      desiredIntZoom !== this.mapIntZoom &&
+      Math.abs(this.renderedZoom - this.mapIntZoom) >= 0.62 &&
+      now - this.lastZoomStepAt >= 1500
+    ) {
+      this.mapIntZoom = desiredIntZoom;
+      this.lastZoomStepAt = now;
+      this.map.setZoom(this.mapIntZoom);
+    }
+
+    // Continuous fractional optical zoom via GPU scale between integer Google zoom tiers
+    const rawScale = Math.pow(2, this.renderedZoom - this.mapIntZoom);
+    const clampedScale = Math.round(Math.max(0.84, Math.min(1.32, rawScale)) * 1000) / 1000;
     const roundedRot = Math.round(this.renderedRot * 10) / 10;
+    const transformStr = `translate(-50%, -50%) rotate(${-roundedRot}deg) scale(${clampedScale})`;
+
+    if (transformStr !== this.lastTransformStr) {
+      this.lastTransformStr = transformStr;
+      this.rotatorEl.style.transform = transformStr;
+    }
+
     if (roundedRot !== this.lastRotApplied) {
       this.lastRotApplied = roundedRot;
-      this.rotatorEl.style.transform = `translate(-50%, -50%) rotate(${-roundedRot}deg)`;
       this.compassNeedleEl.style.transform = `rotate(${-roundedRot}deg)`;
     }
 

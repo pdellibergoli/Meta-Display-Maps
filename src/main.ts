@@ -1040,10 +1040,13 @@ class MetaMapsHudApp {
         badgeText = 'ATTESA SEGNALE GPS…';
         badgeWarn = true;
       } else if (!snap.isSimulating) {
-        const acc = snap.accuracyMeters ? ` ±${Math.round(snap.accuracyMeters)}m` : '';
-        badgeText = `GPS LIVE${acc}`;
+        const kmh = Math.round(snap.speedMps * 3.6);
+        const speedStr = kmh >= 2 ? ` · ${kmh} km/h` : '';
+        const acc = snap.accuracyMeters && kmh < 2 ? ` ±${Math.round(snap.accuracyMeters)}m` : '';
+        badgeText = `GPS LIVE${speedStr}${acc}`;
       } else {
-        badgeText = `DEMO · ${snap.simSpeedMultiplier}×`;
+        const kmh = Math.round(snap.speedMps * 3.6);
+        badgeText = `DEMO · ${kmh} km/h (${snap.simSpeedMultiplier}×)`;
       }
 
       if (badgeText !== this.navDom.lastBadge || badgeWarn !== this.navDom.lastBadgeWarn) {
